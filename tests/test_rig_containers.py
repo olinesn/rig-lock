@@ -198,9 +198,9 @@ def test_a_build_step_is_the_jobs_while_only_the_jobs_client_builds(machine):
 	assert [p.pid for _, _, p in w.sample()[1].top] == [600]
 
 
-def test_a_container_whose_start_is_still_on_its_way_waits_a_look(machine):
-	# Docker's events are followed; a container appears with no event yet: not counted at that look, either way. Its event
-	# comes: the job's. Another never gets one: outside from the next look
+def test_a_container_whose_start_is_still_on_its_way_is_waited_for(machine):
+	# Docker's events are followed; a container appears with no event yet: not counted, either way, for a look and 2 s.
+	# Its event comes: the job's. Another never gets one: outside once that wait is over
 	c = rig.Containers("job-1")
 	c.live["docker"] = 1
 	w = rig.Watch(job="job-1", containers=c)
@@ -212,6 +212,9 @@ def test_a_container_whose_start_is_still_on_its_way_waits_a_look(machine):
 	c.inbox.append(rig.Sighting("start", ("docker", A), "a", "img", None,
 		[rig.Client(100, 100, True, "run", ["img"], "docker run img")], []))
 	machine[201].cpu += 1.0
+	machine[301].cpu += 1.0
+	users, load = w.sample()  # a look (1 s) later: A is the job's; B's event may still come (it waits GRACE, 2 s)
+	assert c.verdicts[("docker", A)][0] is True and load.top == [] and w.desktops == {} and c.unsure(machine[301])
 	machine[301].cpu += 1.0
 	users, load = w.sample()
 	assert [p.pid for _, _, p in load.top] == [301] and set(w.desktops) == {(301, 301)}

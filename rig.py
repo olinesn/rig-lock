@@ -967,6 +967,7 @@ LOOKING = {"events", "logs", "stats", "ps", "inspect", "top", "version", "info",
 COMPOSE_LABELS = ("com.docker.compose.project", "io.podman.compose.project")
 JOB_LABEL = "rig.job"  # a container labelled rig.job=<the job's RIG_JOB> is the job's
 RECENT = 3.0  # s the clients seen at a container's event stay candidates for its next events
+GRACE = 2.0  # s (and at least a look) a container seen before its event waits for it: on a busy machine an event comes late
 HEX_ID = re.compile(r"[0-9a-f]{64}")
 CONTAINERS_DIR = "rig-containers"  # RIG_ROOT/rig-containers/<job>.json: the running job's containers, for rig.py status
 
@@ -1210,7 +1211,7 @@ class Containers:
 		self.before = {}  # key: (name, image) of the containers there were as the events began to be followed
 		self.names = {}  # key: (name, image), from its events
 		self.verdicts = {}  # key: (the job's, why)
-		self.first = {}  # key: the look a container's processes were first seen at, its event still to come
+		self.first = {}  # key: (look, t) a container's processes were first seen at, its event still to come
 		self.keys = {}  # (pid, start): what each process was to the engines at the last look (keys_of)
 		self.looks = 0
 		self.engine_own = self.build_own = False  # at the last look
@@ -1424,10 +1425,10 @@ class Containers:
 				memo[c.pid] = key
 		return {(p.pid, p.start): memo.get(p.pid) for p in procs.values()}
 
-	def look(self, procs, own):
+	def look(self, procs, own, t=None):
 		"""At each look (Watch.sample), before any process is judged: what each process is to the engines, the events
 		since the last look, the containers first seen, and whom the build steps and the engines' daemons work for now.
-		own(p): Watch.own for a process."""
+		own(p): Watch.own for a process; t: the look's time (time.perf_counter's, as Watch.sample's)."""
 		self.keys = self.keys_of(procs)
 		self.drain()
 		job_on = job_builds = other_on = other_builds = False
@@ -1453,11 +1454,18 @@ class Containers:
 				self.settle(key, False, "running as the run began")
 			elif not self.live.get(key[0]):
 				self.settle(key, False, "%s's events aren't followed%s" % (key[0], " (%s)" % self.why[key[0]] if key[0] in self.why else ""))
-			elif self.looks - self.first.setdefault(key, self.looks) >= 1:  # its event would have come by now
+			elif self.waited(key, t):  # its event would have come by now
 				self.settle(key, False, "no docker or podman client was seen starting it")
 		self.engine_own, self.build_own = job_on and not other_on, job_builds and not other_builds
 		self.looks += 1
 		self.publish()
+
+	def waited(self, key, t):
+		"""Whether a container first seen with no event yet has waited for its event long enough: a look and GRACE s
+		(t: the look's time, Watch.sample's)."""
+		t = time.perf_counter() if t is None else t
+		look, since = self.first.setdefault(key, (self.looks, t))
+		return self.looks - look >= 1 and t - since >= GRACE
 
 	def drain(self):
 		"""Judge the containers' events since the last look."""
@@ -1679,7 +1687,7 @@ class Watch:
 			q = procs[q.ppid]
 		# Before anything is judged: which containers are the job's, and whom docker's build steps and engine work for
 		if self.containers:
-			self.containers.look(procs, lambda p: self.own(p, procs))
+			self.containers.look(procs, lambda p: self.own(p, procs), t)
 		unsure = self.containers.unsure if self.containers else (lambda p: False)
 		own, measured = set(), self.prev_t is not None and t > self.prev_t
 		held = {}
