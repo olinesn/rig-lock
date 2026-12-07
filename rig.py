@@ -112,6 +112,32 @@ first, which re-runs it under rig.py unless it is already part of the rig's
 current job. Likewise rig.py run, inside the rig's current job, runs its command
 at once, in that job, instead of waiting for the rig its own job holds.
 
+Containers (Linux: Docker, Podman). A container's processes don't descend from
+the job: the job runs a client (docker run, podman run, docker compose up,
+docker build) and the engine (dockerd and containerd, or podman's conmon)
+starts them. So rig.py, from when it holds the lock, follows each engine's
+events (docker's API socket, podman events), and at each event that makes or
+starts a container (created, connected to its network, started, restarted, a
+command run in it) looks at the docker, podman and compose clients running
+then. A container is the job's when a client of the job's (one by the rule
+above, or one running in a container of the job's) could have made that event
+and no other client could, or when it is labelled rig.job=<the job's RIG_JOB>;
+then every process in it (by its cgroup, or by descent from its containerd-shim
+or conmon) is the job's, with its load, the devices it opens and a desktop it
+draws. So are docker's build steps while only the job's clients build, and the
+engine's daemons (dockerd, containerd, buildkitd, rootless networking) while
+the job's clients or containers use them and no other client does; a client
+that only looks (docker ps, logs, stats, inspect, events) doesn't count. Every
+other container is outside the job, as before: one someone else made, one that
+was running when the run began (an earlier run's too: restart it inside the
+job), one whose maker no client shows (a program on docker's API: label it),
+and every container of an engine whose events can't be followed (the log's
+third line says why). A client outside the job that runs a command in the
+job's container (docker exec) makes it outside from then on. The log says
+which container is whose and why (CONTAINER lines), and status marks the
+running job's containers (RIG_ROOT/rig-containers/<job>.json, kept by its
+rig.py while it runs).
+
 The lock. On Linux, a flock on RIG_ROOT/.rig.lock (~/sleap-bench), which the
 kernel releases if rig.py dies, and RIG_BUSY saying who holds it (from the
 moment its rig.py has the flock, while it waits for quiet too) and the process
@@ -184,10 +210,12 @@ The Python standard library only. On Linux and macOS run it with /usr/bin/python
 Windows with any 64-bit Python 3.9 or newer (campy's own environment will do).
 """
 
-import argparse, collections, contextlib, datetime, fnmatch, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, time
+import argparse, collections, contextlib, datetime, fnmatch, hashlib, http.client, json, os, re, shlex, shutil, signal, socket
+import subprocess, sys, threading, time, urllib.parse
 
 WINDOWS = os.name == "nt"
 MACOS = sys.platform == "darwin"
+LINUX = sys.platform.startswith("linux")
 if WINDOWS:
 	import msvcrt
 	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -321,7 +349,10 @@ class Proc:
 	# unsure (Windows): a python.exe whose command line can't be read and that has no rig.py marker (classify)
 	# gpus: the GPUs (nvidia-smi's indexes) it runs CUDA on, when known; partner: the GPU whose run's job it is
 	# in, for a run holding another GPU (Watch). Read both with getattr: they are set only where known
-	__slots__ = ("pid", "ppid", "sid", "start", "cpu", "io", "kinds", "cmd", "job", "user", "exe", "unsure", "gpus", "partner")
+	# ctr (Linux): what it is to the container engines (container_of); client (Linux): a docker, podman or compose
+	# client's command line (its words), else None. Also read with getattr
+	__slots__ = ("pid", "ppid", "sid", "start", "cpu", "io", "kinds", "cmd", "job", "user", "exe", "unsure", "gpus", "partner",
+		"ctr", "client")
 
 def read_proc(pid, cameras):
 	"""A Proc for pid, or None if it is gone or a kernel thread (Linux)."""
@@ -347,6 +378,9 @@ def read_proc(pid, cameras):
 		p.cmd = "[" + stat[stat.index("(") + 1:stat.rindex(")")] + "]"
 	p.kinds, p.io, p.job, p.user = set(), None, None, None
 	comm = stat[stat.index("(") + 1:stat.rindex(")")]
+	# A container's, a docker build step's or a container engine's (Containers); a container client's command line
+	p.ctr = container_of(pid, comm, p.cmd)
+	p.client = p.cmd.split() if comm in CONTAINER_CLIENTS and not p.cmd.startswith("[") else None
 	if is_ephys(comm):  # by name: seen whoever runs it, before its open files (another user's are hidden)
 		p.kinds.add("ephys")
 	if comm in DESKTOP:
@@ -895,18 +929,687 @@ class Sides:
 				return h["gpu"]
 		return None
 
+# Containers (Linux), Docker's and Podman's: which are the job's (Containers)
+# Their command-line clients, by /proc/<pid>/comm (Docker's compose and buildx plugins run as programs of their own)
+CONTAINER_CLIENTS = {"docker", "docker-compose", "docker-buildx", "podman", "podman-compose"}
+# Daemons that work for whoever asks them: Docker's and containerd, BuildKit, and the rootless engines' network helpers
+CONTAINER_ENGINES = {"dockerd", "containerd", "buildkitd", "docker-proxy", "rootlesskit", "slirp4netns", "pasta",
+	"pasta.avx2", "rootlessport", "aardvark-dns"}
+# Processes that each work for one container, which their command line names: containerd's shim (containerd-shim-runc-v2,
+# whose comm the kernel cuts to 15 characters), the OCI runtimes, Podman's conmon
+CONTAINER_HELPERS = {"containerd-shim", "runc", "crun", "conmon"}
+# A container's cgroup, as /proc/<pid>/cgroup gives it: Docker's (systemd's cgroup driver, or cgroupfs), Podman's (and its
+# conmon's), and a docker build's steps: BuildKit runs each RUN in a cgroup of its own, under no container docker lists
+# (on the EVO-X2, /system.slice/system.slice:docker:<25 characters>)
+CONTAINER_CGROUPS = (
+	(re.compile(r"/docker-([0-9a-f]{64})\.scope(?:/|$)", re.M), "docker"),
+	(re.compile(r"/docker/([0-9a-f]{64})(?:/|$)", re.M), "docker"),
+	(re.compile(r"/libpod-(?:conmon-)?([0-9a-f]{64})(?:\.scope)?(?:/|$)", re.M), "podman"),
+	(re.compile(r":docker:([0-9a-z]{16,})(?:/|$)", re.M), "build"),
+	(re.compile(r"/docker/buildkit/([0-9a-z]{16,})(?:/|$)", re.M), "build"))
+# An OCI runtime's bundle (runc --bundle <folder>): the container it creates or runs
+CONTAINER_BUNDLES = (
+	(re.compile(r"/moby/([0-9a-f]{64})/?$"), "docker"),
+	(re.compile(r"/buildkit/executor/([0-9a-z]{16,})/?$"), "build"),
+	(re.compile(r"/([0-9a-f]{64})/userdata/?$"), "podman"))
+# The options a client takes before its command that take a value (docker's, podman's, compose's): any other takes none
+CLIENT_VALUE_OPTIONS = {"-H", "--host", "-c", "--context", "-l", "--log-level", "--config", "--tlscacert", "--tlscert",
+	"--tlskey", "--root", "--runroot", "--storage-driver", "--storage-opt", "--cgroup-manager", "--connection", "--url",
+	"--identity", "--events-backend", "--conmon", "--runtime", "--runtime-flag", "--tmpdir", "--network-cmd-path",
+	"--network-config-dir", "--hooks-dir", "--module", "--imagestore", "--volumepath", "--cni-config-dir", "--ssh",
+	"--out", "-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--ansi",
+	"--parallel", "--progress"}
+# Commands that only look (list, inspect, follow logs, stats or events): a client running one gives the engines no work
+# to speak of
+LOOKING = {"events", "logs", "stats", "ps", "inspect", "top", "version", "info", "wait", "port", "diff", "images",
+	"history", "search", "help", "ls", "login", "logout", "context", "config"}
+COMPOSE_LABELS = ("com.docker.compose.project", "io.podman.compose.project")
+JOB_LABEL = "rig.job"  # a container labelled rig.job=<the job's RIG_JOB> is the job's
+RECENT = 3.0  # s the clients seen at a container's event stay candidates for its next events
+HEX_ID = re.compile(r"[0-9a-f]{64}")
+CONTAINERS_DIR = "rig-containers"  # RIG_ROOT/rig-containers/<job>.json: the running job's containers, for rig.py status
+
+def read_small(path):
+	"""A /proc file's bytes, or None (gone, or another user's to read)."""
+	try:
+		fd = os.open(path, os.O_RDONLY)
+	except OSError:
+		return None
+	try:
+		chunks = []
+		while True:
+			b = os.read(fd, 65536)
+			if not b:
+				return b"".join(chunks)
+			chunks.append(b)
+	except OSError:
+		return None
+	finally:
+		os.close(fd)
+
+def proc_stat(pid):
+	"""(ppid, sid, start) of a Linux process, or None once it has ended."""
+	data = read_small("/proc/%d/stat" % pid)
+	try:
+		fields = data.rsplit(b")", 1)[1].split()
+		return None if fields[0] == b"Z" else (int(fields[1]), int(fields[3]), int(fields[19]))
+	except (AttributeError, IndexError, ValueError):
+		return None
+
+def option(words, name):
+	"""The value of a command line's option name (name value, or name=value), or None."""
+	for i, w in enumerate(words):
+		if w == name:
+			return words[i + 1] if i + 1 < len(words) else None
+		if w.startswith(name + "="):
+			return w[len(name) + 1:]
+	return None
+
+def cgroup_container(text):
+	"""(engine, id) of the container, or docker build step ('build'), whose cgroup /proc/<pid>/cgroup's text names; or None."""
+	for pattern, engine in CONTAINER_CGROUPS:
+		m = pattern.search(text or "")
+		if m:
+			return engine, m.group(1)
+	return None
+
+def helper_container(comm, words):
+	"""(engine, id) of the container a runtime helper works for, from its command line: containerd's shim (in Docker's
+	namespace, moby), runc or crun (by their bundle's folder), Podman's conmon; else None."""
+	if comm == "containerd-shim":
+		cid = option(words, "-id")
+		return ("docker", cid) if option(words, "-namespace") == "moby" and cid and HEX_ID.fullmatch(cid) else None
+	if comm == "conmon":
+		cid = option(words, "-c") or option(words, "--cid")
+		return ("podman", cid) if cid and HEX_ID.fullmatch(cid) else None
+	bundle = option(words, "--bundle") or option(words, "-b") or ""
+	for pattern, engine in CONTAINER_BUNDLES:
+		m = pattern.search(bundle)
+		if m:
+			return engine, m.group(1)
+	return None
+
+def container_of(pid, comm, cmd):
+	"""What a Linux process is to the container engines: (engine, id) when it is in, or works for, a container of Docker's
+	('docker') or Podman's ('podman'), or a docker build's step ('build'); ('engine', comm) for an engine's daemon; None
+	for anything else. By its cgroup, or a helper's command line."""
+	if comm in CONTAINER_ENGINES:
+		return "engine", comm
+	if comm in CONTAINER_HELPERS:
+		key = helper_container(comm, cmd.split())
+		if key:
+			return key
+	data = read_small("/proc/%d/cgroup" % pid)
+	return cgroup_container(data.decode(errors="replace")) if data else None
+
+def skip_options(words, i):
+	"""The index of the first word from i on that is neither an option nor an option's value."""
+	while i < len(words) and words[i].startswith("-") and words[i] != "-":
+		if words[i] == "--":
+			return i + 1
+		i += 2 if "=" not in words[i] and words[i] in CLIENT_VALUE_OPTIONS else 1
+	return i
+
+def client_command(words):
+	"""What a docker, podman or compose client was asked to do, from its command line (words, its program first):
+	(command, the words after it). Management commands are unwrapped (docker container run: run; image build, builder
+	build, buildx build and bake: build), and compose's are 'compose:<its command>' (docker compose up and docker-compose
+	up: compose:up). (None, []) when there is none."""
+	while words and words[0].rsplit("/", 1)[-1].startswith("python"):  # podman-compose is a Python script
+		words = words[1:]
+	if not words:
+		return None, []
+	program = words[0].rsplit("/", 1)[-1]
+	i = skip_options(words, 1)
+	if program in ("docker-compose", "podman-compose"):
+		if i < len(words) and words[i] == "compose":  # Docker's compose plugin, which docker runs with its name first
+			i = skip_options(words, i + 1)
+		return ("compose:" + words[i], words[i + 1:]) if i < len(words) else (None, [])
+	if i >= len(words):
+		return None, []
+	command = words[i]
+	if command in ("container", "image", "builder", "buildx", "compose"):
+		j = skip_options(words, i + 1)
+		if j >= len(words):
+			return None, []
+		if command == "compose":
+			return "compose:" + words[j], words[j + 1:]
+		return ("build" if words[j] in ("build", "bake") else words[j]), words[j + 1:]
+	return command, words[i + 1:]
+
+def looking(command):
+	"""Whether a client's command only looks (LOOKING): docker ps, compose logs, ..."""
+	return command is not None and (command in LOOKING or (command.startswith("compose:") and command[8:] in LOOKING))
+
+def building(command, words):
+	"""Whether a client's command builds an image: docker build (buildx build, bake), compose build or up --build."""
+	return command == "build" or command == "compose:build" or ((command or "").startswith("compose:") and "--build" in words)
+
+def image_key(ref):
+	"""An image's name as compared: without docker.io/library/ or localhost/, and with its tag (:latest)."""
+	ref = (ref or "").strip().lower()
+	for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/", "localhost/", "library/"):
+		if ref.startswith(prefix):
+			ref = ref[len(prefix):]
+			break
+	return ref if "@" in ref or ":" in ref.rsplit("/", 1)[-1] else ref + ":latest"
+
+def could_start(command, words, event):
+	"""Whether a client (command and words: client_command's) could have made a container's event (event: its kind, which
+	is create, start or exec, and the container's id, name, image, and whether it is a compose project's): True, False,
+	or None when its command line says too little to tell."""
+	if command is None:
+		return None
+	kind, name = event["kind"], event["name"]
+	if command.startswith("compose:"):
+		if not event["compose"]:
+			return False
+		sub = command[len("compose:"):]
+		return sub == "exec" if kind == "exec" else sub in ("up", "run", "start", "restart", "create")
+	named = any(w and (w == name or (len(w) >= 4 and event["id"].startswith(w))) for w in words)
+	if kind == "exec":
+		return command == "exec" and named
+	if command in ("run", "create"):
+		if command == "create" and kind != "create":
+			return False
+		given = option(words, "--name")
+		if given is not None:
+			return given == name
+		image = image_key(event["image"])
+		return any(image_key(w) == image for w in words if not w.startswith("-"))
+	if command in ("start", "restart"):
+		return kind == "start" and named
+	return False
+
+Client = collections.namedtuple("Client", "pid start mine command words text")
+# A container's create, start or exec (kind) as the engines' events gave it, and the clients that could have made it:
+# the job's (job) and anyone else's (other)
+Sighting = collections.namedtuple("Sighting", "kind key name image label job other")
+
+def client_text(c):
+	return "%d (%s)" % (c.pid, c.text[:100])
+
+def published_path(job):
+	return os.path.join(ROOT, CONTAINERS_DIR, re.sub(r"[^\w.+-]", "_", job) + ".json")
+
+class UnixHTTP(http.client.HTTPConnection):
+	"""HTTP over a Unix socket: Docker's API."""
+
+	def __init__(self, path, timeout=5.0):
+		super().__init__("localhost", timeout=timeout)
+		self.unix_path = path
+
+	def connect(self):
+		sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+		sock.settimeout(self.timeout)
+		sock.connect(self.unix_path)
+		self.sock = sock
+
+def docker_get(path, url):
+	"""What Docker's API at a Unix socket answers a GET with (JSON)."""
+	conn = UnixHTTP(path)
+	try:
+		conn.request("GET", url)
+		resp = conn.getresponse()
+		body = resp.read()
+		if resp.status != 200:
+			raise OSError("HTTP %d %s" % (resp.status, body[:200].decode(errors="replace").strip()))
+		return json.loads(body)
+	finally:
+		conn.close()
+
+def docker_sockets():
+	"""The Unix sockets Docker's daemons listen on here: DOCKER_HOST's (unix://), the system's, and this user's rootless
+	daemon's."""
+	host = os.environ.get("DOCKER_HOST", "")
+	paths = [host[len("unix://"):]] if host.startswith("unix://") else []
+	paths += ["/var/run/docker.sock", os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "docker.sock")]
+	out, seen = [], set()
+	for path in paths:
+		real = os.path.realpath(path)
+		if real not in seen and os.path.exists(real):
+			seen.add(real)
+			out.append(path)
+	return out
+
+class Containers:
+	"""Which containers are the job's (Linux): Docker's and Podman's, and Docker's build steps and the engines' daemons.
+
+	A container's processes descend from nothing the job started (Docker's from containerd's shim, Podman's from conmon,
+	both under systemd), in a session and an environment of their own, so Watch.own can't know them by those. Their
+	cgroup names their container, or a helper's command line does (container_of; a process without either, from the
+	shim or conmon it descends from: keys_of). Who started a container is what the engines' events tell, followed from
+	before the job starts (Docker's API at its socket, podman events): at each of a container's events (its create, its
+	network joined, its start, an exec), rig.py lists the docker, podman and compose clients running, the job's or not
+	(by Watch.own's rules: RIG_JOB, the job's session, descent from the job or rig.py; or running in one of the job's
+	containers), and keeps those that could have done it (could_start). A container is the job's when a client of the
+	job's could have created or started it and no other client could; and when it is labelled rig.job=<the job's
+	RIG_JOB>, for a program that starts it through the engine's API itself. Anything else is outside, as before: a
+	container running since before the run, one another client started, one no client was seen starting (a program
+	using the API), and, from then on, one a client outside the job ran a command in (exec). A start whose client
+	wasn't seen (a short-lived one can end before its event arrives) changes nothing.
+
+	Docker's build steps (BuildKit runs each RUN in a cgroup of its own) are the job's while a client of the job's builds
+	and nobody else's does; the engines' daemons (dockerd, containerd, ...), and what they start (unpigz pulling an
+	image), while the job's client or container runs and no other client is at work (one that only looks, such as
+	docker ps, logs or stats, isn't)."""
+
+	def __init__(self, job=None):
+		self.job, self.sid, self.roots = job, None, {os.getpid()}
+		self.lock = threading.Lock()
+		self.inbox = []  # Sightings since the last look, from the events' threads
+		self.recent = {}  # key: [(t, [Client])], the clients at its events in the last RECENT s
+		self.cache = (-1.0, [])  # (t, [Client]): the last list of clients, used again within 10 ms
+		self.helpers = set()  # pids of rig.py's own clients (podman events), which are nobody's
+		self.live = {}  # engine: how many of its event streams are followed now
+		self.why = {}  # engine: why its events can't be followed
+		self.followed = []  # what is followed, for the log
+		self.socks, self.children = [], []
+		self.stopping = self.publishing = False
+		self.before = {}  # key: (name, image) of the containers there were as the events began to be followed
+		self.names = {}  # key: (name, image), from its events
+		self.verdicts = {}  # key: (the job's, why)
+		self.first = {}  # key: the look a container's processes were first seen at, its event still to come
+		self.keys = {}  # (pid, start): what each process was to the engines at the last look (keys_of)
+		self.looks = 0
+		self.engine_own = self.build_own = False  # at the last look
+		self.notes = []  # lines for the run's log
+		self.published = None
+
+	def start(self):
+		"""Follow the engines' events from now on, and list the containers there are."""
+		self.publishing = True
+		for path in docker_sockets():
+			try:
+				self.follow_docker(path)
+			except (OSError, ValueError, http.client.HTTPException) as e:
+				self.why["docker"] = "%s: %s" % (path, e)
+		exe = shutil.which("podman")
+		if exe:
+			try:
+				self.follow_podman(exe)
+			except (OSError, ValueError, subprocess.SubprocessError) as e:
+				self.why["podman"] = str(e)
+		return self
+
+	def follow_docker(self, path):
+		conn = UnixHTTP(path)
+		conn.request("GET", "/events?" + urllib.parse.urlencode({"filters": json.dumps({"type": ["container", "network"]})}))
+		resp = conn.getresponse()
+		if resp.status != 200:
+			raise OSError("HTTP %d %s" % (resp.status, resp.read(200).decode(errors="replace").strip()))
+		conn.sock.settimeout(None)  # the stream waits as long as nothing happens
+		try:
+			listed = docker_get(path, "/containers/json?all=1")
+		except BaseException:
+			conn.close()
+			raise
+		for c in listed:
+			self.before[("docker", c["Id"])] = ((c.get("Names") or ["/?"])[0].lstrip("/"), c.get("Image") or "?")
+		self.socks.append(conn.sock)
+		self.live["docker"] = self.live.get("docker", 0) + 1
+		self.followed.append("docker's (%s)" % path)
+		threading.Thread(target=self.read_docker, args=(conn, resp, path), daemon=True).start()
+
+	def read_docker(self, conn, resp, path):
+		why = "ended"
+		try:
+			while True:
+				line = resp.readline()
+				if not line:
+					break
+				try:
+					ev = json.loads(line)
+				except ValueError:
+					continue
+				action, actor = ev.get("Action") or ev.get("status") or "", ev.get("Actor") or {}
+				attrs = actor.get("Attributes") or {}
+				if ev.get("Type") == "network":
+					if action == "connect":  # just before its start: the client starting it is still there
+						self.event("docker", attrs.get("container"), None)
+					continue
+				if ev.get("Type") == "container":
+					kind = ("create" if action == "create" else "start" if action in ("start", "restart") else
+						"exec" if action.startswith(("exec_create", "exec_start")) else None)
+					self.event("docker", actor.get("ID") or ev.get("id"), kind, attrs.get("name"), attrs.get("image"), attrs)
+		except Exception as e:  # its socket shut (stop), or the daemon gone: nothing more comes either way
+			why = "ended (%s: %s)" % (type(e).__name__, e)
+		finally:
+			with self.lock:
+				self.live["docker"] -= 1
+				if not self.stopping:
+					self.notes.append("CONTAINERS docker's events (%s) %s: a container it starts from now on counts as "
+						"outside the job" % (path, why))
+
+	def follow_podman(self, exe):
+		proc = subprocess.Popen([exe, "events", "--format", "json", "--filter", "type=container"], stdin=subprocess.DEVNULL,
+			stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+		self.helpers.add(proc.pid)
+		self.children.append(proc)
+		listed = subprocess.run([exe, "ps", "--all", "--no-trunc", "--format", "json"], stdin=subprocess.DEVNULL,
+			capture_output=True, timeout=60)
+		if listed.returncode or proc.poll() is not None:
+			proc.kill()
+			proc.wait()
+			raise OSError("podman ps exited %s, podman events %s: %s" % (listed.returncode, proc.returncode,
+				listed.stderr.decode(errors="replace").strip()[:200]))
+		for c in json.loads(listed.stdout or b"[]") or []:
+			self.before[("podman", c["Id"])] = ((c.get("Names") or ["?"])[0], c.get("Image") or "?")
+		self.live["podman"] = self.live.get("podman", 0) + 1
+		self.followed.append("podman's (podman events)")
+		threading.Thread(target=self.read_podman, args=(proc,), daemon=True).start()
+
+	def read_podman(self, proc):
+		why = "ended"
+		try:
+			for line in proc.stdout:
+				try:
+					ev = json.loads(line)
+				except ValueError:
+					continue
+				status = ev.get("Status") or ev.get("status") or ""
+				kind = ("create" if status == "create" else "start" if status in ("start", "restart") else
+					"exec" if status == "exec" else None)  # init comes just before a start: its client is still there
+				self.event("podman", ev.get("ID") or ev.get("id"), kind, ev.get("Name"), ev.get("Image"), ev.get("Attributes"))
+		except Exception as e:
+			why = "ended (%s: %s)" % (type(e).__name__, e)
+		finally:
+			with self.lock:
+				self.live["podman"] -= 1
+				if not self.stopping:
+					self.notes.append("CONTAINERS podman's events %s: a container it starts from now on counts as outside "
+						"the job" % why)
+
+	def event(self, engine, cid, kind, name=None, image=None, labels=None):
+		"""One of a container's events, in an events' thread: the clients that could have made it, among those running
+		now and those seen at the container's events in the last RECENT s (a docker start's client may have ended by the
+		start's event, but was there as the container joined its network)."""
+		if not cid:
+			return
+		key, now, labels = (engine, cid), time.monotonic(), labels or {}
+		clients = self.clients_now(now)
+		with self.lock:
+			for k in [k for k, seen in self.recent.items() if now - seen[-1][0] > RECENT]:
+				del self.recent[k]
+			seen = [(t, cs) for t, cs in self.recent.get(key, ()) if now - t <= RECENT] + [(now, clients)]
+			self.recent[key] = seen
+		if kind is None:
+			return
+		event = {"kind": kind, "id": cid, "name": name or "", "image": image or "",
+			"compose": any(label in labels for label in COMPOSE_LABELS)}
+		job, other = [], []
+		for c in {(c.pid, c.start): c for _, cs in seen for c in cs}.values():
+			could = could_start(c.command, c.words, event)
+			if c.mine and could:
+				job.append(c)
+			elif not c.mine and could is not False:  # one whose command line says too little counts against
+				other.append(c)
+		with self.lock:
+			self.inbox.append(Sighting(kind, key, name, image, labels.get(JOB_LABEL), job, other))
+
+	def clients_now(self, now):
+		"""[Client] for every docker, podman or compose client running now, the newest first: one about to end (a docker
+		start's, as its event comes) is read before it does."""
+		with self.lock:
+			t, clients = self.cache
+		if now - t < 0.01:
+			return clients
+		try:
+			pids = sorted((int(n) for n in os.listdir("/proc") if n.isdigit()), reverse=True)
+		except OSError:
+			pids = []
+		clients = []
+		for pid in pids:
+			comm = read_small("/proc/%d/comm" % pid) if pid not in self.helpers else None
+			if comm and comm.strip().decode(errors="replace") in CONTAINER_CLIENTS:
+				c = self.client(pid)
+				if c:
+					clients.append(c)
+		with self.lock:
+			self.cache = (now, clients)
+		return clients
+
+	def client(self, pid):
+		"""A Client for a docker, podman or compose client process, or None once it has ended (a zombie keeps its comm,
+		but no command line)."""
+		st, cmd = proc_stat(pid), read_small("/proc/%d/cmdline" % pid)
+		if st is None or not cmd:
+			return None
+		words = [w for w in cmd.decode(errors="replace").split("\0") if w]
+		command, rest = client_command(words)
+		return Client(pid, st[2], self.mine(pid, st), command, rest, " ".join(words))
+
+	def mine(self, pid, st):
+		"""Whether a client process is the job's, by Watch.own's rules: it carries the job's RIG_JOB, is in the job's
+		session, or is or descends from the job's first process or rig.py; or it runs in one of the job's containers."""
+		if self.job:
+			env = read_small("/proc/%d/environ" % pid)
+			if env and re.search(rb"(?:^|\0)RIG_JOB=" + re.escape(self.job.encode()) + rb"(?:\0|$)", env):
+				return True
+		if self.sid and st[1] == self.sid:
+			return True
+		roots, q, (ppid, _, start) = self.roots, pid, st
+		for _ in range(64):
+			if q in roots:
+				return True
+			parent = proc_stat(ppid) if ppid > 1 else None
+			if parent is None or parent[2] > start:  # ended, or a newer process that took its pid
+				break
+			q, (ppid, _, start) = ppid, parent
+		data = read_small("/proc/%d/cgroup" % pid)
+		key = cgroup_container(data.decode(errors="replace")) if data else None
+		verdict = self.verdicts.get(key) if key else None
+		return bool(verdict and verdict[0])
+
+	@staticmethod
+	def keys_of(procs):
+		"""{(pid, start): what each process is to the engines}: its own (container_of), or else that of the nearest
+		process it descends from that has one: a container's process outside its cgroup (Podman's, with no cgroups of
+		its own) gets its conmon's, and what an engine starts (unpigz pulling an image) is the engine's."""
+		memo = {}
+		for p in procs.values():
+			chain, q, key = [], p, None
+			while q is not None and len(chain) < 64:
+				if q.pid in memo:
+					key = memo[q.pid]
+					break
+				chain.append(q)
+				key = getattr(q, "ctr", None)
+				if key is not None:
+					break
+				parent = procs.get(q.ppid)
+				q = parent if parent is not None and parent.start <= q.start else None
+			for c in chain:
+				memo[c.pid] = key
+		return {(p.pid, p.start): memo.get(p.pid) for p in procs.values()}
+
+	def look(self, procs, own):
+		"""At each look (Watch.sample), before any process is judged: what each process is to the engines, the events
+		since the last look, the containers first seen, and whom the build steps and the engines' daemons work for now.
+		own(p): Watch.own for a process."""
+		self.keys = self.keys_of(procs)
+		self.drain()
+		job_on = job_builds = other_on = other_builds = False
+		for p in procs.values():
+			words = getattr(p, "client", None)
+			if not words or p.pid in self.helpers:
+				continue
+			command, rest = client_command(words)
+			if own(p):
+				job_on, job_builds = True, job_builds or building(command, rest)
+			else:  # one whose command line says too little counts against
+				other_on = other_on or not looking(command)
+				other_builds = other_builds or command is None or building(command, rest)
+		for key in set(self.keys.values()):
+			if not key or key[0] not in ("docker", "podman"):
+				continue
+			verdict = self.verdicts.get(key)
+			if verdict:
+				job_on = job_on or verdict[0]
+			elif key in self.before:
+				self.settle(key, False, "running since before the run")
+			elif self.looks == 0:
+				self.settle(key, False, "running as the run began")
+			elif not self.live.get(key[0]):
+				self.settle(key, False, "%s's events aren't followed%s" % (key[0], " (%s)" % self.why[key[0]] if key[0] in self.why else ""))
+			elif self.looks - self.first.setdefault(key, self.looks) >= 1:  # its event would have come by now
+				self.settle(key, False, "no docker or podman client was seen starting it")
+		self.engine_own, self.build_own = job_on and not other_on, job_builds and not other_builds
+		self.looks += 1
+		self.publish()
+
+	def drain(self):
+		"""Judge the containers' events since the last look."""
+		with self.lock:
+			inbox, self.inbox = self.inbox, []
+		for s in inbox:
+			self.judge(s)
+
+	def judge(self, s):
+		"""A container's verdict after one of its events (a Sighting)."""
+		if s.name or s.image:
+			self.names[s.key] = (s.name or "?", s.image or "?")
+		old = self.verdicts.get(s.key)
+		if self.job and s.label == self.job:
+			self.settle(s.key, True, "labelled %s=%s" % (JOB_LABEL, self.job))
+		elif s.kind in ("create", "start"):
+			did = "created" if s.kind == "create" else "started"
+			if s.other:
+				self.settle(s.key, False, "%s by %s, outside the job%s" % (did, client_text(s.other[0]),
+					" (or by the job's %s)" % client_text(s.job[0]) if s.job else ""))
+			elif s.job:
+				self.settle(s.key, True, "%s by the job's %s" % (did, client_text(s.job[0])))
+			elif old is None:
+				self.settle(s.key, False, "no docker or podman client was seen making it")
+		elif s.kind == "exec" and s.other and old and old[0]:
+			self.settle(s.key, False, "a client outside the job ran a command in it: %s" % client_text(s.other[0]))
+
+	def settle(self, key, own, why):
+		"""A container's verdict, and a line for the log when it is a new one."""
+		old = self.verdicts.get(key)
+		self.verdicts[key] = (own, why)
+		self.first.pop(key, None)
+		if old is None or old[0] != own:
+			name, image = self.names.get(key) or self.before.get(key) or ("?", "?")
+			with self.lock:
+				self.notes.append("CONTAINER %s %s %s (%s): %s, %s" % (key[0], key[1][:12], name, image,
+					"the job's" if own else "outside the job", why))
+
+	def owns(self, p):
+		"""Whether p works for the job, at the last look: True or False for a container's process, a docker build step's or
+		an engine's; None for any other."""
+		key = self.keys.get((p.pid, p.start))
+		if not key:
+			return None
+		if key[0] == "engine":
+			return self.engine_own
+		if key[0] == "build":
+			return self.build_own
+		verdict = self.verdicts.get(key)
+		return bool(verdict and verdict[0])
+
+	def unsure(self, p):
+		"""Whether p is in a container whose start is still to be judged (its event on the way): it doesn't count at this
+		look, either way."""
+		key = self.keys.get((p.pid, p.start))
+		return bool(key) and key in self.first and key not in self.verdicts
+
+	def take_notes(self):
+		with self.lock:
+			notes, self.notes = self.notes, []
+		return notes
+
+	def rules(self):
+		"""What the log says about containers before the job starts; None where no engine is to be seen."""
+		if not self.followed and not self.why:
+			return None
+		text = ("containers: %s events followed. A container that a docker, podman or compose client of the job's creates "
+			"or starts during the run (and no other client could have), or one labelled %s=%s, is the job's, and so is all "
+			"it uses; so are docker's build steps and engine while only the job's clients use them. Any other container is "
+			"outside the job" % (" and ".join(self.followed) or "no engine's", JOB_LABEL, self.job))
+		for engine, why in sorted(self.why.items()):
+			text += "; %s's events can't be followed (%s): its containers count as outside the job" % (engine, why)
+		return text
+
+	def jobs_container_pids(self, procs):
+		"""The pids of procs in the job's containers (after the job ends: what it left running)."""
+		self.drain()
+		return {pid for (pid, _), key in self.keys_of(procs).items()
+			if key and key[0] in ("docker", "podman") and self.verdicts.get(key, (False,))[0]}
+
+	def left_running(self, procs):
+		"""Log lines for the job's containers still running after the job ended."""
+		self.drain()
+		keys = {key for key in self.keys_of(procs).values()
+			if key and key[0] in ("docker", "podman") and self.verdicts.get(key, (False,))[0]}
+		return ["CONTAINER still running after the job: %s %s %s (%s); a run that starts while it runs counts it as "
+			"outside its job" % ((key[0], key[1][:12]) + (self.names.get(key) or self.before.get(key) or ("?", "?")))
+			for key in sorted(keys)]
+
+	def publish(self):
+		"""The job's containers, for rig.py status: RIG_ROOT/rig-containers/<job>.json, rewritten when they change."""
+		own = sorted([k[0], k[1]] for k, v in self.verdicts.items() if v[0])
+		if not self.publishing or not self.job or own == self.published:
+			return
+		self.published = own
+		path = published_path(self.job)
+		with contextlib.suppress(OSError):
+			os.makedirs(os.path.dirname(path), exist_ok=True)
+			with open(path + ".tmp", "w", encoding="utf-8") as f:
+				json.dump({"job": self.job, "own": own}, f)
+			os.replace(path + ".tmp", path)
+
+	@classmethod
+	def published_by(cls, job):
+		"""For rig.py status: a Containers knowing the containers the running job's rig.py found to be the job's."""
+		c = cls(job)
+		with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+			with open(published_path(job), encoding="utf-8") as f:
+				data = json.load(f)
+			for engine, cid in data["own"] if data.get("job") == job else ():
+				c.verdicts[(engine, cid)] = (True, "the job's, as its rig.py found")
+		return c
+
+	def stop(self):
+		"""Stop following the events (the run has ended)."""
+		self.stopping = True
+		for sock in self.socks:
+			with contextlib.suppress(OSError):
+				sock.shutdown(socket.SHUT_RDWR)
+		for proc in self.children:
+			with contextlib.suppress(OSError):
+				proc.terminate()
+			try:
+				proc.wait(5)
+			except subprocess.TimeoutExpired:
+				proc.kill()
+				proc.wait()
+		if self.published is not None:
+			with contextlib.suppress(OSError):
+				os.remove(published_path(self.job))
+
+def container_tag(p):
+	"""' [docker container 3f2a1b4c5d6e]', ' [docker build step]' or ' [container engine]' for a process that is one."""
+	key = getattr(p, "ctr", None)
+	if not key:
+		return ""
+	return " [%s]" % ("container engine" if key[0] == "engine" else "docker build step" if key[0] == "build" else
+		"%s container %s" % (key[0], key[1][:12]))
+
 class Watch:
 	"""Which processes are outside the job, and the CPU and disk they use. gpu: the GPU a run holding one GPU
-	holds; partners: a function giving the runs holding other GPUs (gpu_holders()), whose jobs are not outside."""
+	holds; partners: a function giving the runs holding other GPUs (gpu_holders()), whose jobs are not outside.
+	containers: a Containers (Linux), which says which containers, docker build steps and engines are the job's."""
 
-	def __init__(self, job=None, sid=None, root_pid=None, background=None, allow=(), gpu=None, partners=None):
+	def __init__(self, job=None, sid=None, root_pid=None, background=None, allow=(), gpu=None, partners=None, containers=None):
 		self.job, self.sid, self.root_pid = job, sid, root_pid
+		self.containers = containers
 		self.background = background
 		self.allow = set(allow)  # kinds neither waited for nor counted (--allow): only noted, in self.allowed
 		self.allowed = []  # outside the job at the last sample, using only allowed kinds
 		self.me = {os.getpid()}
 		self.prev, self.prev_t, self.prev_disk = {}, None, None
-		self.desktops = {}  # (pid, start): Proc, every desktop up at the last sample
+		self.desktops = {}  # (pid, start): Proc, every desktop up at the last sample but the job's own
 		self.ancestors = set()
 		self.own_pids = set()
 		self.own_keys = set()  # (pid, start) of the job's processes at the last sample (gpu<N>.pids), not rig.py's ancestors
@@ -920,7 +1623,10 @@ class Watch:
 			return True
 		if WINDOWS and p.pid in self.ancestors:  # what started rig.py waits for it, and may be a python.exe
 			return True
-		return self.below(p, procs, self.me | {self.root_pid})
+		if self.below(p, procs, self.me | {self.root_pid}):
+			return True
+		# a process of the job's container, or a docker build step or an engine's daemon working for the job alone
+		return bool(self.containers and self.containers.owns(p))
 
 	@staticmethod
 	def below(p, procs, roots):
@@ -966,14 +1672,19 @@ class Watch:
 		sides = Sides(procs, holders) if holders else None
 		off, own_keys, shared, part_cpu, part_io = [], set(), {}, 0.0, 0.0
 		self.allowed = []
-		self.desktops = {(p.pid, p.start): p for p in procs.values() if "desktop" in p.kinds}
 		self.ancestors, q = set(), procs.get(os.getpid())
 		while q and q.ppid in procs and procs[q.ppid].start <= q.start and q.ppid not in self.ancestors:
 			self.ancestors.add(q.ppid)
 			q = procs[q.ppid]
+		# Before anything is judged: which containers are the job's, and whom docker's build steps and engine work for
+		if self.containers:
+			self.containers.look(procs, lambda p: self.own(p, procs))
+		unsure = self.containers.unsure if self.containers else (lambda p: False)
 		own, measured = set(), self.prev_t is not None and t > self.prev_t
 		held = {}
 		for p in procs.values():
+			if unsure(p):  # in a container whose start's event is still on its way: judged at the next look
+				continue
 			key, c, b = (p.pid, p.start), 0.0, 0.0
 			if measured and key in self.prev:
 				dt = t - self.prev_t
@@ -1015,6 +1726,8 @@ class Watch:
 			users += [p for p in ended if (p.pid, p.start) not in marked]
 		self.pending = held
 		self.own_pids, self.own_keys, self.off, self.shared = own, own_keys, off, shared
+		# The desktops up, but the job's own: a desktop in the job's container (or one the job started) is the job's
+		self.desktops = {(p.pid, p.start): p for p in procs.values() if "desktop" in p.kinds and p.pid not in own and not unsure(p)}
 		self.prev = {(p.pid, p.start): (p.cpu, p.io) for p in procs.values()}
 		# Known background (background.json), each entry's processes together: within its ceilings it is
 		# taken out of what is left (rest); above them it stays in, as anything else's load would. Only
@@ -1055,10 +1768,10 @@ class Watch:
 
 def describe(p, width=150):
 	gpus, side = getattr(p, "gpus", None), getattr(p, "partner", None)
-	return "%d %s %s%s%s%s" % (p.pid, ",".join(sorted(p.kinds)) or "-", cmdline(p)[:width],
+	return "%d %s %s%s%s%s%s" % (p.pid, ",".join(sorted(p.kinds)) or "-", cmdline(p)[:width],
 		" (command line unreadable, no rig.py marker)" if getattr(p, "unsure", False) else "",
 		" [on GPU %s]" % ",".join(str(i) for i in sorted(gpus)) if gpus else "",
-		" [the job of the run holding GPU %d]" % side if side is not None else "")
+		" [the job of the run holding GPU %d]" % side if side is not None else "", container_tag(p))
 
 def desktop_text(desktops, short=False):
 	if WINDOWS:
@@ -1075,7 +1788,7 @@ def background_text(background):
 def load_text(load, n=3):
 	cpu, io, top, disks = load[:4]
 	text = "cpu %.1f cores, disk %.0f MB/s%s; %s" % (cpu, io, "" if disks is None else " (all disks %.0f)" % disks, "; ".join(
-		"%d %.1f cores %.0f MB/s %s" % (p.pid, c, b, cmdline(p)[:80]) for c, b, p in top[:n]) or "nothing")
+		"%d %.1f cores %.0f MB/s %s%s" % (p.pid, c, b, cmdline(p)[:80], container_tag(p)) for c, b, p in top[:n]) or "nothing")
 	background = getattr(load, "background", None)
 	if background:
 		text += "; background (background.json): %s; the rest: cpu %.1f cores, disk %.0f MB/s" % (
@@ -1740,6 +2453,13 @@ def log_rules(log, args, bg):
 	for problem in bg.problems:
 		log(problem)
 
+def log_containers(log, ctrs, error=None):
+	"""The log says, before the job starts, what it follows of the container engines (Containers.rules)."""
+	if error:
+		log("containers: the engines' events can't be followed (%s): every container counts as outside the job" % error)
+	elif ctrs and ctrs.rules():
+		log(ctrs.rules())
+
 def wait_quiet(w, args):
 	"""Wait until nothing outside w's job uses a device or loads the CPU or disk; exit 75 instead with --no-wait.
 	The rig is ours by then, but something started without rig.py may still be at work."""
@@ -1781,12 +2501,17 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 			last[key] = now
 			log(text)
 	clocks = Clocks(log)
+	def containers():  # what the last look found about containers (CONTAINER lines)
+		for line in w.containers.take_notes() if w.containers else ():
+			log(line)
 	w.sample()
+	containers()
 	before = dict(w.desktops)
 	log("desktop on the GPU: %s" % desktop_text(before))
 	while alive():
 		users, load = w.sample()
 		looks += 1
+		containers()
 		clocks.sample()
 		if w.gpu is not None:
 			lock.tick(w.own_keys)
@@ -2574,9 +3299,15 @@ def cmd_run(args):
 	lock.acquire(args.owner, args.tag, args.no_wait)
 	got = [None]
 	closing, done = catch_console_close(got, lambda: abandon_run(lock))
-	proc, found = None, []
+	proc, found, ctrs, ctrs_error = None, [], None, None
+	job = "%s-%d" % (re.sub(r"\W", "_", args.tag), os.getpid())
 	try:
 		lock.record(note=WAITING)
+		if LINUX:  # the engines' events, followed from before the job starts, so that none of its containers goes unseen
+			try:
+				ctrs = Containers(job).start()
+			except Exception as e:
+				ctrs_error = "%s: %s" % (type(e).__name__, e)
 		bg = background_for(args)
 		wait_quiet(Watch(background=bg, allow=allowed_kinds(args), gpu=gpu,
 			partners=holders_but(gpu) if gpu is not None else None), args)
@@ -2586,12 +3317,12 @@ def cmd_run(args):
 				say("rig.py run: not now on this experiment machine: %s" % "; ".join(why))
 				sys.exit(75)
 			remove_marker("STOP")
-		job = "%s-%d" % (re.sub(r"\W", "_", args.tag), os.getpid())
 		log = logger(log_path(args, args.tag))
 		# The log's first line before the job starts: a run whose job ran has a log, even when rig.py
 		# is killed (SIGKILL) the moment RIG_BUSY names the job, and the log says nothing more then
 		log("rig.py " + version_text())
 		log_rules(log, args, bg)
+		log_containers(log, ctrs, ctrs_error)
 		for line in gpu_notes:
 			log(line)
 		catch_signals(got)
@@ -2609,10 +3340,12 @@ def cmd_run(args):
 		if cfg:
 			log("experiment machine: %s" % ("; ".join(session_text(s) for s in found) or "nobody logged on"))
 		proc = start_job(args.cmd, env, log)
+		if ctrs:  # the job's clients: also by its session, and by descent from it
+			ctrs.sid, ctrs.roots = proc.pid, {os.getpid(), proc.pid}
 		lock.record(job, proc.pid)
 		log("rig held by %s for %s (job %s, pid %d): %s" % (args.owner, args.tag, job, proc.pid, " ".join(shlex.join(args.cmd).split())))
 		w = Watch(job=job, sid=None if WINDOWS else proc.pid, root_pid=proc.pid, background=bg, allow=allowed_kinds(args),
-			gpu=gpu, partners=holders_but(gpu) if gpu is not None else None)
+			gpu=gpu, partners=holders_but(gpu) if gpu is not None else None, containers=ctrs)
 		stopper = Stopper(cfg, found, allowed_kinds(args)) if cfg else None
 		counts = watch(w, lambda: proc.poll() is None, log, args, got, lock, stopper)
 		stopped = stopper and stopper.why
@@ -2629,14 +3362,18 @@ def cmd_run(args):
 				stop_job(proc, got[0])
 		code = proc.wait()
 		# Whatever the job left running on a device keeps the rig until it ends (at most 60 s; not
-		# while the console closes, when the job object has ended all of it)
+		# while the console closes, when the job object has ended all of it): its processes, and its containers'
 		def leftovers():
-			return [p for p in scan().values() if p.job == job and p.kinds]
+			procs = scan()
+			inside = ctrs.jobs_container_pids(procs) if ctrs else set()
+			return [p for p in procs.values() if p.kinds and (p.job == job or p.pid in inside)]
 		t0 = time.monotonic()
 		while not closing.is_set() and leftovers() and time.monotonic() - t0 < 60:
 			time.sleep(PERIOD)
 		for p in leftovers():
 			log("LEFTOVER still running after the job: %s" % describe(p))
+		for line in ctrs.left_running(scan()) if ctrs else ():
+			log(line)
 		log("job exit %s" % code)
 		finish(counts, log, got[0], stopped)
 		if stopped:
@@ -2649,6 +3386,9 @@ def cmd_run(args):
 		note(verdict)
 		raise
 	finally:
+		if ctrs:
+			with contextlib.suppress(Exception):
+				ctrs.stop()
 		lock.release()
 		for j in JOBS.values():
 			j.close()
@@ -2665,11 +3405,17 @@ def cmd_hold(args):
 	lock.acquire(args.owner, args.tag, args.no_wait)
 	got = [None]
 	closing, done = catch_console_close(got, lock.release)  # the held pid is left running, as on a signal
-	held = False
+	held, ctrs, ctrs_error = False, None, None
 	def running():
 		return alive(args.pid, start)
 	try:
 		lock.record(note=WAITING)
+		if LINUX:  # as in run; the job is named once the held pid's RIG_JOB is read
+			try:
+				ctrs = Containers().start()
+				ctrs.roots = {os.getpid(), args.pid}
+			except Exception as e:
+				ctrs_error = "%s: %s" % (type(e).__name__, e)
 		bg = background_for(args)
 		partners = holders_but(gpu) if gpu is not None else None
 		wait_quiet(Watch(root_pid=args.pid, background=bg, allow=allowed_kinds(args), gpu=gpu, partners=partners), args)
@@ -2677,9 +3423,12 @@ def cmd_hold(args):
 			sys.exit("rig.py hold: pid %d ended while waiting for the rig" % args.pid)
 		p = scan().get(args.pid)
 		job = (p and p.job) or "hold-%d" % args.pid
+		if ctrs:
+			ctrs.job, ctrs.sid = job, p and p.sid
 		log = logger(log_path(args, args.tag))
 		log("rig.py " + version_text())  # before RIG_BUSY names the pid, as in run
 		log_rules(log, args, bg)
+		log_containers(log, ctrs, ctrs_error)
 		for line in gpu_notes:
 			log(line)
 		catch_signals(got)
@@ -2687,7 +3436,7 @@ def cmd_hold(args):
 		held = True
 		log("rig held by %s for %s (running pid %d): %s" % (args.owner, args.tag, args.pid, cmdline(p) if p else "?"))
 		w = Watch(job=p and p.job, sid=p and p.sid, root_pid=args.pid, background=bg, allow=allowed_kinds(args),
-			gpu=gpu, partners=partners)
+			gpu=gpu, partners=partners, containers=ctrs)
 		counts = watch(w, running, log, args, got, lock)
 		finish(counts, log, got[0] and "%s; the held pid was left running" % got[0])
 	except BaseException as e:
@@ -2697,6 +3446,9 @@ def cmd_hold(args):
 		note(verdict + ("; the held pid was left running" if got[0] else ""))
 		raise
 	finally:
+		if ctrs:
+			with contextlib.suppress(Exception):
+				ctrs.stop()
 		lock.release()
 		done.set()
 
@@ -2758,7 +3510,9 @@ def cmd_status(args):
 	bg = background_for(args)
 	# The job's processes (on Windows, those it started); with GPUs held one at a time, those of every such run
 	holders = [h for h in gpu_holders() if h["state"] == "held"] if isinstance(lock, FileLock) else []
-	w = Watch(job=job, root_pid=root, background=bg, partners=(lambda: holders) if holders else None)
+	# The job's containers, as its rig.py found them (Containers.publish)
+	ctrs = Containers.published_by(job) if LINUX and job else None
+	w = Watch(job=job, root_pid=root, background=bg, partners=(lambda: holders) if holders else None, containers=ctrs)
 	w.sample()
 	time.sleep(1.0)
 	_, load = w.sample()
@@ -2792,7 +3546,7 @@ def cmd_status(args):
 		for p in users:
 			# the job's: in it (RIG_JOB, its Windows job object), or below the line's pid=. vm-oline's GPU queue writes its
 			# own line, with pid= but no job=, and runs each job in a job object of its own
-			mine = (job and p.job == job) or (root and Watch.below(p, procs, {root}))
+			mine = (job and p.job == job) or (root and Watch.below(p, procs, {root})) or (ctrs and ctrs.owns(p))
 			side = sides.side(p) if sides else None
 			print("    %s%s" % ("[job] " if mine else "[GPU %d's job] " % side if side is not None else "", describe(p, 120)))
 	print("%-48s %s" % ("desktop on the GPU (not waited for):", desktop_text(
