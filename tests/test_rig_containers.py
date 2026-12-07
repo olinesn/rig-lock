@@ -114,7 +114,7 @@ def test_a_containers_verdict_follows_whose_client_could_have_started_it():
 	mine = rig.Client(10, 10, True, "run", ["--name", "x", "busybox"], run)
 	theirs = rig.Client(20, 20, False, "run", ["busybox"], "docker run busybox")
 	their_exec = rig.Client(21, 21, False, "exec", ["x", "ls"], "docker exec x ls")
-	a, b, d, e = ("docker", A), ("docker", B), ("podman", C), ("docker", "e" * 64)
+	a, b, d, e, f = ("docker", A), ("docker", B), ("podman", C), ("docker", "e" * 64), ("podman", "f" * 64)
 	c.judge(S("create", a, "x", "busybox", None, [mine], []))
 	assert c.verdicts[a][0] is True and "created by the job's 10 (%s)" % run in c.verdicts[a][1]
 	c.judge(S("start", a, "x", "busybox", None, [], []))  # its client had ended by the start: what was seen stands
@@ -123,8 +123,10 @@ def test_a_containers_verdict_follows_whose_client_could_have_started_it():
 	assert c.verdicts[a] == (False, "a client outside the job ran a command in it: 21 (docker exec x ls)")
 	c.judge(S("create", b, "y", "busybox", None, [mine], [theirs]))  # either could have: not the job's
 	assert c.verdicts[b][0] is False and ") (or by the job's 10 (" in c.verdicts[b][1]
-	c.judge(S("start", d, "z", "alpine", None, [], []))  # no client seen (a program using the engine's API)
-	assert c.verdicts[d] == (False, "no docker or podman client was seen making it")
+	c.judge(S("start", d, "z", "alpine", None, [], []))  # no client seen (its client ended first, or the engine's API)
+	assert d not in c.verdicts  # a look decides: by whether its processes descend from the job's
+	c.judge(S("exec", f, "v", "alpine", None, [], [their_exec]))  # someone else's command in an undecided one: outside
+	assert c.verdicts[f] == (False, "a client outside the job ran a command in it: 21 (docker exec x ls)")
 	c.judge(S("create", e, "w", "busybox", "job-1", [], [theirs]))  # labelled rig.job=<the job>: the job's
 	assert c.verdicts[e] == (True, "labelled rig.job=job-1")
 	notes = c.take_notes()
@@ -226,6 +228,57 @@ def test_a_container_whose_start_is_still_on_its_way_is_waited_for(machine):
 	assert c.verdicts[("docker", C)] == (False, "running since before the run")
 
 
+def test_a_container_no_client_was_seen_making_is_the_jobs_when_its_processes_descend_from_the_job(machine):
+	# Two detached podman runs ended before their events came: no client to go by. A's conmon is rig.py's child (rig.py
+	# adopted it as the job's subreaper), and the container's processes are conmon's: the job's. B's conmon is init's
+	# child: outside, once it has waited a look and 2 s for an event that might still name a client
+	c = rig.Containers("job-1")
+	c.live["podman"] = 1
+	w = rig.Watch(job="job-1", containers=c)
+	w.sample()
+	me = os.getpid()
+	for key in (("podman", A), ("podman", B)):
+		c.inbox.append(rig.Sighting("start", key, "x", "img", None, [], []))
+	machine.update({p.pid: p for p in (fake(200, "/usr/bin/conmon --api-version 1 -c " + A, ppid=me, ctr=("podman", A)),
+		fake(201, "busy", ppid=200, ctr=("podman", A), kinds={"desktop"}),
+		fake(300, "/usr/bin/conmon --api-version 1 -c " + B, ppid=1, ctr=("podman", B)),
+		fake(301, "busy", ppid=300, ctr=("podman", B), kinds={"desktop"}))})
+	users, load = w.sample()
+	assert c.verdicts[("podman", A)] == (True, "its processes descend from the job's")
+	assert ("podman", B) not in c.verdicts and c.unsure(machine[301]) and load.top == [] and w.desktops == {}
+	for _ in range(2):
+		machine[201].cpu += 1.0
+		machine[301].cpu += 1.0
+		users, load = w.sample()
+	assert [p.pid for _, _, p in load.top] == [301] and set(w.desktops) == {(301, 301)}
+	assert c.verdicts[("podman", B)] == (False, "no docker or podman client was seen starting it")
+	assert [n.split(":")[1].strip() for n in c.take_notes()] == ["the job's, its processes descend from the job's",
+		"outside the job, no docker or podman client was seen starting it"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("setsid"), reason="needs Linux")
+def test_what_the_job_leaves_behind_descends_from_the_run_and_is_waited_for(tmp_path, rig_run):
+	# The job starts a process in a session of its own, without the job's environment, and its parent ends at once
+	# (setsid -f), as a podman run leaves its conmon behind. As the job's subreaper rig.py adopts it: it is rig.py's
+	# child, not init's, so its busy core is the job's; once it ends, rig.py waits for it (no zombie is left)
+	d = tmp_path
+	(d / "orphan.sh").write_text("\n".join([
+		"sleep 0.3",
+		"cut -d' ' -f4 /proc/$$/stat > %s/ppid" % d,
+		"timeout 1.5 sh -c 'while :; do :; done'"]))
+	(d / "job.sh").write_text("\n".join([
+		"echo $PPID > %s/rigpid" % d,
+		"setsid -f env -i PATH=/usr/bin:/bin /bin/sh %s/orphan.sh" % d,
+		"sleep 3",
+		"ps -o stat= --ppid $PPID | grep -c Z > %s/zombies || true" % d]))
+	r = rig_run("run", "tester", "left", "--", "bash", str(d / "job.sh"))
+	log = rig_run.log("left")
+	assert r.returncode == 0, r.stdout + r.stderr + log
+	assert (d / "ppid").read_text().split() == (d / "rigpid").read_text().split(), log  # rig.py's child
+	assert (d / "zombies").read_text().strip() == "0", log
+	assert "LOAD" not in log and last(log).startswith("RIG_CLEAN"), log
+
+
 def test_status_knows_the_running_jobs_containers(tmp_path, monkeypatch):
 	monkeypatch.setattr(rig, "ROOT", str(tmp_path))
 	none = rig.Containers("job-0")  # a run with no container of its own writes nothing
@@ -322,7 +375,7 @@ def test_a_container_someone_else_starts_during_the_run_is_outside(rig_run, tmp_
 	pull(engine)
 	name = "rig-test-theirs-%d" % os.getpid()
 	started = tmp_path / "started"
-	run = rig_run.popen("run", "tester", "theirs", "--", "bash", "-c", "touch %s; sleep 7" % started)
+	run = rig_run.popen("run", "tester", "theirs", "--", "bash", "-c", "touch %s; sleep 9" % started)
 	try:
 		# once the job runs (not while rig.py still waits for a quiet machine), a container is started outside it,
 		# with a busy core and a desktop's name
@@ -332,7 +385,10 @@ def test_a_container_someone_else_starts_during_the_run_is_outside(rig_run, tmp_
 			time.sleep(0.1)
 		assert started.exists(), "the job didn't start"
 		time.sleep(1.0)
-		subprocess.run([engine, "run", "-d", "--rm", "--name", name, IMAGE, "sh", "-c", "(%s) & %s; wait" % (DESK, BUSY)],
+		# 6 s, not BUSY's and DESK's 4 and 3: a podman run's client can end before its event comes, and then rig.py
+		# waits a look and 2 s for its processes to show whose it is
+		long = "(%s) & %s; wait" % (DESK.replace("Xwayland 3", "Xwayland 6"), BUSY.replace("timeout 4", "timeout 6"))
+		subprocess.run([engine, "run", "-d", "--rm", "--name", name, IMAGE, "sh", "-c", long],
 			check=True, capture_output=True, timeout=120)
 		assert run.wait(60) == 0
 		log = rig_run.log("theirs")

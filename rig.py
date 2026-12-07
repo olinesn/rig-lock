@@ -106,7 +106,9 @@ the panel from opening. --allow takes any of the kinds above, comma-separated.
 
 A process belongs to the job when it carries the job's RIG_JOB in its
 environment (everything the job starts does, even with setsid or nohup), is in
-the job's session, or descends from the job; on Windows, when it is in the
+the job's session, or descends from the job (on Linux, rig.py adopts what the
+job's processes leave behind when their parent ends, as their subreaper, so a
+daemon that forks twice still descends from it); on Windows, when it is in the
 job's Windows job object (everything the job starts is). A script can take
 the rig itself by sourcing rig_guard.sh (bash) or rig_guard.ps1 (PowerShell)
 first, which re-runs it under rig.py unless it is already part of the rig's
@@ -125,15 +127,19 @@ above, or one running in a container of the job's) could have made that event
 and no other client could, or when it is labelled rig.job=<the job's RIG_JOB>;
 then every process in it (by its cgroup, or by descent from its containerd-shim
 or conmon) is the job's, with its load, the devices it opens and a desktop it
-draws. So are docker's build steps while only the job's clients build, and the
+draws. A container no client was seen making (a detached podman run can end
+before Podman's event comes) is the job's when its processes descend from the
+job's: as their subreaper, rig.py adopts the conmon a podman run of the job's
+leaves behind, and conmon starts the container's processes. So are docker's build steps while only the job's clients build, and the
 engine's daemons (dockerd, containerd, buildkitd, rootless networking) while
 the job's clients or containers use them and no other client does; a client
 that only looks (docker ps, logs, stats, inspect, events) doesn't count. Every
 other container is outside the job, as before: one someone else made, one that
 was running when the run began (an earlier run's too: restart it inside the
-job), one whose maker no client shows (a program on docker's API: label it),
-and every container of an engine whose events can't be followed (the log's
-third line says why). A client outside the job that runs a command in the
+job), one whose maker no client shows and whose processes don't descend from
+the job (a program on docker's API: label it), and every container of an engine
+whose events can't be followed and whose processes don't descend from the job
+(the log's third line says why). A client outside the job that runs a command in the
 job's container (docker exec) makes it outside from then on. The log says
 which container is whose and why (CONTAINER lines), and status marks the
 running job's containers (RIG_ROOT/rig-containers/<job>.json, kept by its
@@ -998,6 +1004,44 @@ def proc_stat(pid):
 	except (AttributeError, IndexError, ValueError):
 		return None
 
+PR_SET_CHILD_SUBREAPER = 36  # prctl(2)
+
+def become_subreaper():
+	"""Make rig.py the subreaper of what it starts from now on (Linux): a process whose parent ends while it runs (a
+	daemon that forks twice; Podman's conmon, which every podman run leaves behind) becomes rig.py's child, not init's,
+	and so still descends from the run. Whether it worked. rig.py must then wait for those that end (reap_orphans)."""
+	try:
+		import ctypes
+		return ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+	except (OSError, AttributeError):
+		return False
+
+def reap_orphans(keep):
+	"""Wait for each of rig.py's children that has ended, but those in keep (pids whose Popen waits for them: the job's
+	first process, podman events): what rig.py adopted as a subreaper would stay a zombie until rig.py ends. By pid,
+	never os.waitpid(-1), which could take the job's exit status from its Popen."""
+	me = os.getpid()
+	try:
+		listed = [read_small("/proc/self/task/%s/children" % tid) for tid in os.listdir("/proc/self/task")]
+		if None in listed:  # a kernel without CONFIG_PROC_CHILDREN: every process, by its parent
+			pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+		else:
+			pids = [int(w) for data in listed for w in data.split()]
+	except (OSError, ValueError):
+		return
+	for pid in pids:
+		if pid in keep:
+			continue
+		data = read_small("/proc/%d/stat" % pid)
+		try:
+			fields = data.rsplit(b")", 1)[1].split()
+			ended = fields[0] == b"Z" and int(fields[1]) == me
+		except (AttributeError, IndexError, ValueError):
+			continue
+		if ended:
+			with contextlib.suppress(OSError):  # ChildProcessError: waited for already
+				os.waitpid(pid, os.WNOHANG)
+
 def option(words, name):
 	"""The value of a command line's option name (name value, or name=value), or None."""
 	for i, w in enumerate(words):
@@ -1186,10 +1230,13 @@ class Containers:
 	(by Watch.own's rules: RIG_JOB, the job's session, descent from the job or rig.py; or running in one of the job's
 	containers), and keeps those that could have done it (could_start). A container is the job's when a client of the
 	job's could have created or started it and no other client could; and when it is labelled rig.job=<the job's
-	RIG_JOB>, for a program that starts it through the engine's API itself. Anything else is outside, as before: a
-	container running since before the run, one another client started, one no client was seen starting (a program
-	using the API), and, from then on, one a client outside the job ran a command in (exec). A start whose client
-	wasn't seen (a short-lived one can end before its event arrives) changes nothing.
+	RIG_JOB>, for a program that starts it through the engine's API itself. When no client was seen at its create or
+	start (a detached podman run can end before Podman's event comes), the container is the job's if its processes
+	descend from the job's: rig.py is the job's subreaper (become_subreaper), so the conmon a podman run of the job's
+	leaves behind is rig.py's child, not init's. Anything else is outside, as before: a container running since before
+	the run, one another client started, one no client was seen starting and whose processes don't descend from the
+	job's (a program using the API; it waits a look and GRACE s first), and, from then on, one a client outside the job
+	ran a command in (exec). A later start whose client wasn't seen changes nothing.
 
 	Docker's build steps (BuildKit runs each RUN in a cgroup of its own) are the job's while a client of the job's builds
 	and nobody else's does; the engines' daemons (dockerd, containerd, ...), and what they start (unpigz pulling an
@@ -1442,14 +1489,23 @@ class Containers:
 			else:  # one whose command line says too little counts against
 				other_on = other_on or not looking(command)
 				other_builds = other_builds or command is None or building(command, rest)
-		for key in set(self.keys.values()):
-			if not key or key[0] not in ("docker", "podman"):
-				continue
+		members = {}  # key: [Proc] in that container
+		for p in procs.values():
+			key = self.keys.get((p.pid, p.start))
+			if key and key[0] in ("docker", "podman"):
+				members.setdefault(key, []).append(p)
+		for key, ps in members.items():
 			verdict = self.verdicts.get(key)
 			if verdict:
 				job_on = job_on or verdict[0]
 			elif key in self.before:
 				self.settle(key, False, "running since before the run")
+			# No event decided it, but the job started it: Podman's conmon, which a podman run of the job's leaves behind,
+			# is rig.py's child (become_subreaper) and the container's processes are conmon's. own(p) is Watch.own, which
+			# is True here only by its own rules: this container has no verdict
+			elif any(own(p) for p in ps):
+				self.settle(key, True, "its processes descend from the job's")
+				job_on = True
 			elif self.looks == 0:
 				self.settle(key, False, "running as the run began")
 			elif not self.live.get(key[0]):
@@ -1488,9 +1544,9 @@ class Containers:
 					" (or by the job's %s)" % client_text(s.job[0]) if s.job else ""))
 			elif s.job:
 				self.settle(s.key, True, "%s by the job's %s" % (did, client_text(s.job[0])))
-			elif old is None:
-				self.settle(s.key, False, "no docker or podman client was seen making it")
-		elif s.kind == "exec" and s.other and old and old[0]:
+			# else no client was seen: a detached podman run can end before its event comes. look() decides, by whether
+			# its processes descend from the job's
+		elif s.kind == "exec" and s.other and (old is None or old[0]):  # undecided too: else descent would make it the job's
 			self.settle(s.key, False, "a client outside the job ran a command in it: %s" % client_text(s.other[0]))
 
 	def settle(self, key, own, why):
@@ -1533,11 +1589,13 @@ class Containers:
 		if not self.followed and not self.why:
 			return None
 		text = ("containers: %s events followed. A container that a docker, podman or compose client of the job's creates "
-			"or starts during the run (and no other client could have), or one labelled %s=%s, is the job's, and so is all "
+			"or starts during the run (and no other client could have), or that no client was seen making and whose "
+			"processes descend from the job's (a detached podman run's), or one labelled %s=%s, is the job's, and so is all "
 			"it uses; so are docker's build steps and engine while only the job's clients use them. Any other container is "
 			"outside the job" % (" and ".join(self.followed) or "no engine's", JOB_LABEL, self.job))
 		for engine, why in sorted(self.why.items()):
-			text += "; %s's events can't be followed (%s): its containers count as outside the job" % (engine, why)
+			text += ("; %s's events can't be followed (%s): its containers count as outside the job, but those whose "
+				"processes descend from the job's" % (engine, why))
 		return text
 
 	def jobs_container_pids(self, procs):
@@ -1626,6 +1684,7 @@ class Watch:
 		self.gpu, self.partners = gpu, partners
 		self.off = []  # the job's processes on a GPU this run doesn't hold, at the last sample
 		self.shared = {}  # {GPU: holder} of the runs on other GPUs whose job ran at the last sample
+		self.reap = None  # when rig.py adopts what the job leaves behind: the pids its Popens wait for (reap_orphans)
 
 	def own(self, p, procs):
 		if p.pid in self.me or (self.job and p.job == self.job) or (self.sid and p.sid == self.sid):
@@ -1673,6 +1732,8 @@ class Watch:
 		"""(foreign device users, foreign load) now: [(Proc, kinds)], (cores, MB/s, [(cores, MB/s, Proc)],
 		MB/s all disks moved or None)."""
 		holders = self.partners() if self.partners else []
+		if self.reap is not None:  # what rig.py adopted from the job (become_subreaper) and has ended
+			reap_orphans(self.reap)
 		# Windows' monotonic() ticks every 15.6 ms
 		t = time.perf_counter()
 		procs = scan(self.own_pids, gpus=True) if self.gpu is not None or holders else scan(self.own_pids)
@@ -3348,6 +3409,8 @@ def cmd_run(args):
 			log("the banner shows the test (pid %s)" % banner_pid())
 		if cfg:
 			log("experiment machine: %s" % ("; ".join(session_text(s) for s in found) or "nobody logged on"))
+		# What the job leaves behind when its parent ends (Podman's conmon, a daemon that forks twice) stays in its tree
+		adopts = LINUX and become_subreaper()
 		proc = start_job(args.cmd, env, log)
 		if ctrs:  # the job's clients: also by its session, and by descent from it
 			ctrs.sid, ctrs.roots = proc.pid, {os.getpid(), proc.pid}
@@ -3355,6 +3418,8 @@ def cmd_run(args):
 		log("rig held by %s for %s (job %s, pid %d): %s" % (args.owner, args.tag, job, proc.pid, " ".join(shlex.join(args.cmd).split())))
 		w = Watch(job=job, sid=None if WINDOWS else proc.pid, root_pid=proc.pid, background=bg, allow=allowed_kinds(args),
 			gpu=gpu, partners=holders_but(gpu) if gpu is not None else None, containers=ctrs)
+		if adopts:
+			w.reap = {proc.pid} | (ctrs.helpers if ctrs else set())
 		stopper = Stopper(cfg, found, allowed_kinds(args)) if cfg else None
 		counts = watch(w, lambda: proc.poll() is None, log, args, got, lock, stopper)
 		stopped = stopper and stopper.why
