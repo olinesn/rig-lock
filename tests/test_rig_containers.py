@@ -150,26 +150,27 @@ def test_the_jobs_container_is_the_jobs_and_anothers_is_outside(machine):
 	# The job's docker client (its RIG_JOB) ran container A; someone else's ran B. Each has a busy process and a desktop
 	# (as a desktop image's sway and Xwayland); dockerd works while the job's client runs
 	c = rig.Containers("job-1")
-	c.judge(rig.Sighting("create", ("docker", A), "desk", "lab-desktop:trial1", None,
-		[rig.Client(100, 100, True, "run", ["-d", "lab-desktop:trial1"], "docker run -d lab-desktop:trial1")], []))
+	c.judge(rig.Sighting("create", ("docker", A), "desk", "desktop-image:1", None,
+		[rig.Client(100, 100, True, "run", ["-d", "desktop-image:1"], "docker run -d desktop-image:1")], []))
 	c.judge(rig.Sighting("create", ("docker", B), "other", "busybox", None, [],
 		[rig.Client(500, 500, False, "run", ["busybox"], "docker run busybox")]))
-	machine.update({p.pid: p for p in (fake(100, "docker run -d lab-desktop:trial1", job="job-1", client=True),
+	machine.update({p.pid: p for p in (fake(100, "docker run -d desktop-image:1", job="job-1", client=True),
 		fake(200, "containerd-shim-runc-v2 -namespace moby -id " + A, ctr=("docker", A)),
 		fake(201, "firefox", ppid=200, ctr=("docker", A)), fake(202, "sway -c /etc/sway.config", ppid=200, ctr=("docker", A),
 			kinds={"desktop"}),
 		fake(300, "containerd-shim-runc-v2 -namespace moby -id " + B, ctr=("docker", B)),
 		fake(301, "busy", ppid=300, ctr=("docker", B)), fake(302, "Xwayland :1", ppid=300, ctr=("docker", B), kinds={"desktop"}),
-		fake(400, "/usr/bin/dockerd -H fd://", ctr=("engine", "dockerd")))})
+		fake(400, "/usr/bin/dockerd -H fd://", ctr=("engine", "dockerd")),
+		fake(150, "Xwayland :2", job="job-1", kinds={"desktop"}))})  # a desktop the job started itself, in no container
 	w = rig.Watch(job="job-1", containers=c)
 	w.sample()
 	for pid in (201, 301, 400):
 		machine[pid].cpu += 1.0
 	users, load = w.sample()
 	assert [p.pid for _, _, p in load.top] == [301] and round(load.cpu, 1) == 1.0, load
-	assert set(w.desktops) == {(302, 302)}  # the job's own desktop is no desktop sighting
+	assert set(w.desktops) == {(302, 302)}  # the job's own desktops (its container's, its own) are no desktop sighting
 	assert "301 1.0 cores 0 MB/s busy [docker container bbbbbbbbbbbb]" in rig.load_text(load)
-	assert [n.split(":")[0] for n in c.take_notes()] == ["CONTAINER docker 07f8c2b4ec90 desk (lab-desktop", "CONTAINER docker bbbbbbbbbbbb other (busybox)"]
+	assert [n.split(":")[0] for n in c.take_notes()] == ["CONTAINER docker 07f8c2b4ec90 desk (desktop-image", "CONTAINER docker bbbbbbbbbbbb other (busybox)"]
 	# Someone else's docker ps changes nothing; their docker pull keeps dockerd busy for them too: then it is outside
 	machine[501] = fake(501, "docker ps", client=True)
 	machine[400].cpu += 1.0

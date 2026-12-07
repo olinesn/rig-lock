@@ -53,8 +53,9 @@ On Linux (every process the user can see; other users' processes show only their
   desktop  a desktop drawing on the GPU (gnome-shell, Xwayland, Xorg, GNOME's gsd-xsettings,
            mutter-x11-frames and portal helper xdg-desktop-portal-gnome, ...; any user,
            the login screen too). run does not wait for it (it would not go away),
-           but says in the log which was up, and a desktop that starts or ends
-           during the run contaminates it.
+           but says in the log which was up, and a desktop outside the job that
+           starts or ends during the run contaminates it (one the job starts, in
+           a container of its own or not, is the job's).
 
 On macOS (rig_macos.py beside this file says how each is seen; every user's CPU, through ps, but only this
 user's processes' open files, disk and environment):
@@ -3372,8 +3373,10 @@ def cmd_run(args):
 			time.sleep(PERIOD)
 		for p in leftovers():
 			log("LEFTOVER still running after the job: %s" % describe(p))
-		for line in ctrs.left_running(scan()) if ctrs else ():
-			log(line)
+		if ctrs:  # what was found since the last look (CONTAINER lines), and the job's containers still running
+			still = ctrs.left_running(scan())
+			for line in ctrs.take_notes() + still:
+				log(line)
 		log("job exit %s" % code)
 		finish(counts, log, got[0], stopped)
 		if stopped:
