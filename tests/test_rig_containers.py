@@ -256,6 +256,31 @@ def test_a_container_no_client_was_seen_making_is_the_jobs_when_its_processes_de
 		"outside the job, no docker or podman client was seen starting it"]
 
 
+def test_a_container_decided_before_its_event_is_logged_by_its_name(machine):
+	# A look decides two containers by their processes before any of their events came (Podman's came after the look on
+	# GitHub's runners): each line waits for an event to name the container. A's comes; B's doesn't, and its line is
+	# written anyway a look and 2 s later
+	c = rig.Containers("job-1")
+	c.live["podman"] = 1
+	w = rig.Watch(job="job-1", containers=c)
+	w.sample()
+	me = os.getpid()
+	machine.update({p.pid: p for p in (fake(200, "conmon -c " + A, ppid=me, ctr=("podman", A)),
+		fake(300, "conmon -c " + B, ppid=me, ctr=("podman", B)))})
+	w.sample()
+	assert c.verdicts[("podman", A)][0] is True and c.verdicts[("podman", B)][0] is True and c.take_notes() == []
+	c.inbox.append(rig.Sighting("create", ("podman", A), "web", "nginx", None,
+		[rig.Client(100, 100, True, "run", ["--name", "web", "nginx"], "podman run --name web nginx")], []))
+	w.sample()
+	assert c.take_notes() == ["CONTAINER podman 07f8c2b4ec90 web (nginx): the job's, created by the job's 100 "
+		"(podman run --name web nginx)"]
+	w.sample()
+	assert c.take_notes() == ["CONTAINER podman bbbbbbbbbbbb ? (?): the job's, its processes descend from the job's"]
+	c.settle(("podman", C), False, "running as the run began")  # the run ends before an event or a look names it
+	assert c.take_notes() == [] and c.take_notes(final=True) == ["CONTAINER podman cccccccccccc ? (?): outside the job, "
+		"running as the run began"]
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("setsid"), reason="needs Linux")
 def test_what_the_job_leaves_behind_descends_from_the_run_and_is_waited_for(tmp_path, rig_run):
 	# The job starts a process in a session of its own, without the job's environment, and its parent ends at once

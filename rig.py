@@ -1263,6 +1263,8 @@ class Containers:
 		self.looks = 0
 		self.engine_own = self.build_own = False  # at the last look
 		self.notes = []  # lines for the run's log
+		self.unnoted = {}  # key: (look, t) its verdict changed at, its line waiting for an event to name it (note)
+		self.t = 0.0  # the last look's time (Watch.sample's)
 		self.published = None
 
 	def start(self):
@@ -1476,6 +1478,7 @@ class Containers:
 		"""At each look (Watch.sample), before any process is judged: what each process is to the engines, the events
 		since the last look, the containers first seen, and whom the build steps and the engines' daemons work for now.
 		own(p): Watch.own for a process; t: the look's time (time.perf_counter's, as Watch.sample's)."""
+		self.t = t = time.perf_counter() if t is None else t
 		self.keys = self.keys_of(procs)
 		self.drain()
 		job_on = job_builds = other_on = other_builds = False
@@ -1512,6 +1515,9 @@ class Containers:
 				self.settle(key, False, "%s's events aren't followed%s" % (key[0], " (%s)" % self.why[key[0]] if key[0] in self.why else ""))
 			elif self.waited(key, t):  # its event would have come by now
 				self.settle(key, False, "no docker or podman client was seen starting it")
+		for key, (look, since) in list(self.unnoted.items()):  # decided a look and GRACE s ago, no event has named it
+			if self.looks - look >= 1 and t - since >= GRACE:
+				self.note(key)
 		self.engine_own, self.build_own = job_on and not other_on, job_builds and not other_builds
 		self.looks += 1
 		self.publish()
@@ -1548,17 +1554,29 @@ class Containers:
 			# its processes descend from the job's
 		elif s.kind == "exec" and s.other and (old is None or old[0]):  # undecided too: else descent would make it the job's
 			self.settle(s.key, False, "a client outside the job ran a command in it: %s" % client_text(s.other[0]))
+		if s.key in self.unnoted and s.key in self.names:  # decided before any event named it: its line, by name
+			self.note(s.key)
 
 	def settle(self, key, own, why):
-		"""A container's verdict, and a line for the log when it is a new one."""
+		"""A container's verdict, and a line for the log when it is a new one: at once when its name is known, else once
+		an event names it, or a look and GRACE s later (look). A look can decide a container by its processes' descent
+		before any of its events comes: Podman's can come seconds after its container starts."""
 		old = self.verdicts.get(key)
 		self.verdicts[key] = (own, why)
 		self.first.pop(key, None)
 		if old is None or old[0] != own:
-			name, image = self.names.get(key) or self.before.get(key) or ("?", "?")
-			with self.lock:
-				self.notes.append("CONTAINER %s %s %s (%s): %s, %s" % (key[0], key[1][:12], name, image,
-					"the job's" if own else "outside the job", why))
+			self.unnoted[key] = (self.looks, self.t)
+			if key in self.names or key in self.before:
+				self.note(key)
+
+	def note(self, key):
+		"""A container's line for the log, from its verdict now."""
+		self.unnoted.pop(key, None)
+		own, why = self.verdicts[key]
+		name, image = self.names.get(key) or self.before.get(key) or ("?", "?")
+		with self.lock:
+			self.notes.append("CONTAINER %s %s %s (%s): %s, %s" % (key[0], key[1][:12], name, image,
+				"the job's" if own else "outside the job", why))
 
 	def owns(self, p):
 		"""Whether p works for the job, at the last look: True or False for a container's process, a docker build step's or
@@ -1579,7 +1597,10 @@ class Containers:
 		key = self.keys.get((p.pid, p.start))
 		return bool(key) and key in self.first and key not in self.verdicts
 
-	def take_notes(self):
+	def take_notes(self, final=False):
+		"""The lines for the log since the last call; final (the run has ended): with those still waiting for a name."""
+		for key in list(self.unnoted) if final else ():
+			self.note(key)
 		with self.lock:
 			notes, self.notes = self.notes, []
 		return notes
@@ -3448,7 +3469,7 @@ def cmd_run(args):
 			log("LEFTOVER still running after the job: %s" % describe(p))
 		if ctrs:  # what was found since the last look (CONTAINER lines), and the job's containers still running
 			still = ctrs.left_running(scan())
-			for line in ctrs.take_notes() + still:
+			for line in ctrs.take_notes(final=True) + still:
 				log(line)
 		log("job exit %s" % code)
 		finish(counts, log, got[0], stopped)
@@ -3514,6 +3535,10 @@ def cmd_hold(args):
 		w = Watch(job=p and p.job, sid=p and p.sid, root_pid=args.pid, background=bg, allow=allowed_kinds(args),
 			gpu=gpu, partners=partners, containers=ctrs)
 		counts = watch(w, running, log, args, got, lock)
+		if ctrs:  # what was found since the last look (CONTAINER lines)
+			ctrs.drain()
+			for line in ctrs.take_notes(final=True):
+				log(line)
 		finish(counts, log, got[0] and "%s; the held pid was left running" % got[0])
 	except BaseException as e:
 		if not held or not running():
