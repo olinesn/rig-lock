@@ -1549,7 +1549,7 @@ class Containers:
 	def publish(self):
 		"""The job's containers, for rig.py status: RIG_ROOT/rig-containers/<job>.json, rewritten when they change."""
 		own = sorted([k[0], k[1]] for k, v in self.verdicts.items() if v[0])
-		if not self.publishing or not self.job or own == self.published:
+		if not self.publishing or not self.job or own == (self.published or []):  # nothing written for a run with none
 			return
 		self.published = own
 		path = published_path(self.job)

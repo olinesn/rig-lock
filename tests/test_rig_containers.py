@@ -224,6 +224,10 @@ def test_a_container_whose_start_is_still_on_its_way_waits_a_look(machine):
 
 def test_status_knows_the_running_jobs_containers(tmp_path, monkeypatch):
 	monkeypatch.setattr(rig, "ROOT", str(tmp_path))
+	none = rig.Containers("job-0")  # a run with no container of its own writes nothing
+	none.publishing = True
+	none.publish()
+	assert not os.path.exists(rig.published_path("job-0"))
 	c = rig.Containers("job-1")
 	c.publishing = True
 	c.settle(("docker", A), True, "created by the job's 10 (docker run busybox)")
