@@ -122,7 +122,7 @@ def test_a_containers_verdict_follows_whose_client_could_have_started_it():
 	c.judge(S("exec", a, "x", "busybox", None, [], [their_exec]))  # someone else's command in it: outside from now on
 	assert c.verdicts[a] == (False, "a client outside the job ran a command in it: 21 (docker exec x ls)")
 	c.judge(S("create", b, "y", "busybox", None, [mine], [theirs]))  # either could have: not the job's
-	assert c.verdicts[b][0] is False and "outside the job (or by the job's 10" in c.verdicts[b][1]
+	assert c.verdicts[b][0] is False and ") (or by the job's 10 (" in c.verdicts[b][1]
 	c.judge(S("start", d, "z", "alpine", None, [], []))  # no client seen (a program using the engine's API)
 	assert c.verdicts[d] == (False, "no docker or podman client was seen making it")
 	c.judge(S("create", e, "w", "busybox", "job-1", [], [theirs]))  # labelled rig.job=<the job>: the job's

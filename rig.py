@@ -1475,7 +1475,7 @@ class Containers:
 		elif s.kind in ("create", "start"):
 			did = "created" if s.kind == "create" else "started"
 			if s.other:
-				self.settle(s.key, False, "%s by %s, outside the job%s" % (did, client_text(s.other[0]),
+				self.settle(s.key, False, "%s by %s%s" % (did, client_text(s.other[0]),
 					" (or by the job's %s)" % client_text(s.job[0]) if s.job else ""))
 			elif s.job:
 				self.settle(s.key, True, "%s by the job's %s" % (did, client_text(s.job[0])))
