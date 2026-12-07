@@ -117,33 +117,33 @@ at once, in that job, instead of waiting for the rig its own job holds.
 
 Containers (Linux: Docker, Podman). A container's processes don't descend from
 the job: the job runs a client (docker run, podman run, docker compose up,
-docker build) and the engine (dockerd and containerd, or podman's conmon)
-starts them. So rig.py, from when it holds the lock, follows each engine's
-events (docker's API socket, podman events), and at each event that makes or
-starts a container (created, connected to its network, started, restarted, a
-command run in it) looks at the docker, podman and compose clients running
-then. A container is the job's when a client of the job's (one by the rule
-above, or one running in a container of the job's) could have made that event
-and no other client could, or when it is labelled rig.job=<the job's RIG_JOB>;
-then every process in it (by its cgroup, or by descent from its containerd-shim
-or conmon) is the job's, with its load, the devices it opens and a desktop it
-draws. A container no client was seen making (a detached podman run can end
-before Podman's event comes) is the job's when its processes descend from the
-job's: as their subreaper, rig.py adopts the conmon a podman run of the job's
-leaves behind, and conmon starts the container's processes. So are docker's build steps while only the job's clients build, and the
-engine's daemons (dockerd, containerd, buildkitd, rootless networking) while
-the job's clients or containers use them and no other client does; a client
-that only looks (docker ps, logs, stats, inspect, events) doesn't count. Every
-other container is outside the job, as before: one someone else made, one that
-was running when the run began (an earlier run's too: restart it inside the
-job), one whose maker no client shows and whose processes don't descend from
-the job (a program on docker's API: label it), and every container of an engine
-whose events can't be followed and whose processes don't descend from the job
-(the log's third line says why). A client outside the job that runs a command in the
-job's container (docker exec) makes it outside from then on. The log says
-which container is whose and why (CONTAINER lines), and status marks the
-running job's containers (RIG_ROOT/rig-containers/<job>.json, kept by its
-rig.py while it runs).
+docker build) and the engine (dockerd and containerd, or podman's conmon) starts
+them. So rig.py, from when it holds the lock, follows each engine's events
+(docker's API socket, podman events), and at each event that makes or starts a
+container (created, connected to its network, started, restarted, a command run
+in it) looks at the docker, podman and compose clients running then. A container
+is the job's when a client of the job's (one by the rule above, or one running
+in a container of the job's) could have made that event and no other client
+could, or when it is labelled rig.job=<the job's RIG_JOB>; then every process in
+it (by its cgroup, or by descent from its containerd-shim or conmon) is the
+job's, with its load, the devices it opens and a desktop it draws. A container
+no client was seen making (a detached podman run can end before Podman's event
+comes) is the job's when its processes descend from the job's: as their
+subreaper, rig.py adopts the conmon a podman run of the job's leaves behind, and
+conmon starts the container's processes. So are docker's build steps while only
+the job's clients build, and the engine's daemons (dockerd, containerd,
+buildkitd, rootless networking) while the job's clients or containers use them
+and no other client does; a client that only looks (docker ps, logs, stats,
+inspect, events) doesn't count. Every other container is outside the job, as
+before: one someone else made, one that was running when the run began (an
+earlier run's too: restart it inside the job), one whose maker no client shows
+and whose processes don't descend from the job (a program on docker's API: label
+it), and every container of an engine whose events can't be followed and whose
+processes don't descend from the job (the log's third line says why). A client
+outside the job that runs a command in the job's container (docker exec) makes
+it outside from then on. The log says which container is whose and why
+(CONTAINER lines), and status marks the running job's containers
+(RIG_ROOT/rig-containers/<job>.json, kept by its rig.py while it runs).
 
 The lock. On Linux, a flock on RIG_ROOT/.rig.lock (~/sleap-bench), which the
 kernel releases if rig.py dies, and RIG_BUSY saying who holds it (from the
