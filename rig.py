@@ -217,7 +217,7 @@ The Python standard library only. On Linux and macOS run it with /usr/bin/python
 Windows with any 64-bit Python 3.9 or newer (campy's own environment will do).
 """
 
-import argparse, collections, contextlib, datetime, fnmatch, hashlib, http.client, json, os, re, shlex, shutil, signal, socket
+import argparse, collections, contextlib, datetime, errno, fnmatch, hashlib, http.client, json, os, re, shlex, shutil, signal, socket
 import subprocess, sys, threading, time, urllib.parse
 
 WINDOWS = os.name == "nt"
@@ -2720,6 +2720,18 @@ def logger(path):
 		say(line)
 	return log
 
+def make_log_dir(args, who):
+	"""--log-dir's folder, made (parents too) before anything is written to it or the rig is taken, so that a
+	folder that doesn't exist yet is no failure, and one that can't be made ends the run at once, in one line."""
+	if not args.log_dir:
+		return
+	try:
+		os.makedirs(args.log_dir, exist_ok=True)
+		if not os.access(args.log_dir, os.W_OK | os.X_OK):  # there, but not for writing: else it fails after the wait
+			raise PermissionError(errno.EACCES, "not writable")
+	except OSError as e:
+		sys.exit("rig.py %s: can't use --log-dir %s: %s" % (who, args.log_dir, e.strerror or e))
+
 def log_path(args, tag):
 	return os.path.join(args.log_dir or os.getcwd(), re.sub(r"[^\w.+-]", "_", tag) + ".rig.log")
 
@@ -3372,6 +3384,7 @@ def gpu_plan(args, experiment, job=True):
 def cmd_run(args):
 	if not args.cmd:
 		sys.exit("rig.py run: no command (rig.py run <owner> <tag> -- cmd ...)")
+	make_log_dir(args, "run")
 	lock = make_lock()
 	if in_current_job(lock):
 		# The job holding the rig asked for it again: waiting would wait on itself forever
@@ -3497,6 +3510,7 @@ def cmd_hold(args):
 	start = proc_start(args.pid)
 	if start is None:
 		sys.exit("rig.py hold: pid %d is not running" % args.pid)
+	make_log_dir(args, "hold")
 	gpu, _, gpu_notes = gpu_plan(args, experiment_config() is not None, job=False)
 	lock = make_lock(gpu)
 	lock.acquire(args.owner, args.tag, args.no_wait)
