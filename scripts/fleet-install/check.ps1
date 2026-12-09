@@ -45,8 +45,9 @@ if (-not $py) { [Console]::Error.WriteLine('check.ps1: no RIG_PYTHON (the 64-bit
 & $py (Join-Path $here 'rig.py') install --check 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { "FAILED: the installed lock in $root isn't this folder's (rig.py install --check)"; exit 3 }
 $logs = Join-Path $here 'check-logs'
+# '--' quoted, as in rig_guard.ps1: typed bare on the line, PowerShell could take it for itself
 $owner = if ($env:RIG_OWNER) { $env:RIG_OWNER } else { 'rig-lock install check' }
-& $py (Join-Path $root 'rig.py') run --no-wait --log-dir $logs $owner check -- powershell -NoProfile -Command 'Start-Sleep 4' 2>&1 | Select-Object -Last 3
+& $py (Join-Path $root 'rig.py') run --no-wait --log-dir $logs $owner check '--' powershell -NoProfile -Command 'Start-Sleep 4' 2>&1 | Select-Object -Last 3
 $rc = $LASTEXITCODE
 if ($rc -eq 75) { 'PENDING: the rig was busy; run check.ps1 again when it is free'; exit 75 }
 "check exit $rc"
