@@ -1004,7 +1004,25 @@ def proc_stat(pid):
 	except (AttributeError, IndexError, ValueError):
 		return None
 
-PR_SET_CHILD_SUBREAPER = 36  # prctl(2)
+PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36  # prctl(2)
+
+def die_with_rig():
+	"""A preexec_fn for a helper rig.py starts and follows for the whole run (podman events, Linux): the kernel ends the
+	helper (SIGTERM) as soon as rig.py ends, however it ends. Without it a rig.py that is killed (SIGKILL, the OOM killer)
+	leaves its podman events running for good, as init's, and every later run counts its CPU as load outside its job.
+	The signal comes when the thread that started the helper ends, so start it from rig.py's main thread; and, since the
+	child runs it between fork and exec, while rig.py has no other thread."""
+	try:
+		import ctypes
+		parent, prctl = os.getpid(), ctypes.CDLL(None, use_errno=True).prctl
+	except (OSError, AttributeError):  # no prctl: not Linux
+		return None
+
+	def child():
+		prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+		if os.getppid() != parent:  # rig.py ended before the prctl
+			os._exit(1)
+	return child
 
 def become_subreaper():
 	"""Make rig.py the subreaper of what it starts from now on (Linux): a process whose parent ends while it runs (a
@@ -1270,17 +1288,19 @@ class Containers:
 	def start(self):
 		"""Follow the engines' events from now on, and list the containers there are."""
 		self.publishing = True
-		for path in docker_sockets():
-			try:
-				self.follow_docker(path)
-			except (OSError, ValueError, http.client.HTTPException) as e:
-				self.why["docker"] = "%s: %s" % (path, e)
+		# podman events first: it is started (die_with_rig) while rig.py has no other thread, which a fork's preexec_fn needs
 		exe = shutil.which("podman")
 		if exe:
 			try:
 				self.follow_podman(exe)
 			except (OSError, ValueError, subprocess.SubprocessError) as e:
 				self.why["podman"] = str(e)
+		for path in docker_sockets():
+			try:
+				self.follow_docker(path)
+			except (OSError, ValueError, http.client.HTTPException) as e:
+				self.why["docker"] = "%s: %s" % (path, e)
+		self.followed.sort(key=lambda s: s.startswith("podman"))  # docker's first in the log, as before
 		return self
 
 	def follow_docker(self, path):
@@ -1334,7 +1354,7 @@ class Containers:
 
 	def follow_podman(self, exe):
 		proc = subprocess.Popen([exe, "events", "--format", "json", "--filter", "type=container"], stdin=subprocess.DEVNULL,
-			stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+			stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=die_with_rig())
 		self.helpers.add(proc.pid)
 		self.children.append(proc)
 		listed = subprocess.run([exe, "ps", "--all", "--no-trunc", "--format", "json"], stdin=subprocess.DEVNULL,
