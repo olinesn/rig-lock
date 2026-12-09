@@ -3,3 +3,5 @@
 *.txt    text
 *.yml    text
 *.md     text
+# Shell scripts keep \n in a Windows checkout too: they are copied from it to Linux machines
+*.sh     text eol=lf
