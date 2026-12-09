@@ -306,7 +306,9 @@ def test_what_the_job_leaves_behind_descends_from_the_run_and_is_waited_for(tmp_
 	assert r.returncode == 0, r.stdout + r.stderr + log
 	assert (d / "ppid").read_text().split() == (d / "rigpid").read_text().split(), log  # rig.py's child
 	assert (d / "zombies").read_text().strip() == "0", log
-	assert "LOAD" not in log and last(log).startswith("RIG_CLEAN"), log
+	# A look above RIG_CPU from the runner itself (Runner.Worker or pytest at a core) logs a LOAD line that doesn't
+	# count; the orphan's busy core, the job's, is never in one
+	assert not load_naming(log, "while :") and last(log).startswith("RIG_CLEAN"), log
 
 
 def test_status_knows_the_running_jobs_containers(tmp_path, monkeypatch):
@@ -444,7 +446,10 @@ def test_a_docker_build_the_job_runs_is_the_jobs(rig_run, tmp_path):
 		r = rig_run("run", "tester", "build", "--", "docker", "build", "--no-cache", "-q", "-t", tag, str(ctx))
 		log = rig_run.log("build")
 		assert r.returncode == 0, r.stdout + r.stderr + log
-		assert "LOAD" not in log and last(log).startswith("RIG_CLEAN"), log
+		# Not the build step's busy core, nor the engine working for it, in any LOAD line (one from the runner itself
+		# can come, and doesn't count)
+		assert not load_naming(log, "while :", "[docker build step]", "[container engine]"), log
+		assert last(log).startswith("RIG_CLEAN"), log
 	finally:
 		subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
