@@ -16,7 +16,7 @@ if (-not $Commit -or -not $Owner -or $args.Count) { [Console]::Error.WriteLine($
 if ($Commit -cnotmatch '^[0-9a-f]{7,40}$') { [Console]::Error.WriteLine("install.ps1: '$Commit' is not a commit (7 to 40 hex digits)"); exit 2 }
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ((Split-Path -Leaf $here) -ne "rig-lock-$Commit") {
-	[Console]::Error.WriteLine("install.ps1: this folder is $(Split-Path -Leaf $here), not rig-lock-$Commit: are these that commit's files?"); exit 2
+	[Console]::Error.WriteLine("install.ps1: this folder is $(Split-Path -Leaf $here), not rig-lock-${Commit}: are these that commit's files?"); exit 2
 }
 $root = if ($env:RIG_ROOT) { $env:RIG_ROOT } else { 'C:\campy_data\live' }
 if (Test-Path (Join-Path $root 'gpu.lock')) { 'gpu.lock exists: rig held, not installing'; exit 75 }
