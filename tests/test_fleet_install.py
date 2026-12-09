@@ -1,0 +1,176 @@
+"""scripts/fleet-install: the scripts that install one commit of the lock on a machine and check it there.
+
+Their arguments: a commit and an owner, the folder named for that commit, and the check's test hours, which
+must mean what experiment.json's "hours" mean to rig.py (rig.in_hours). Then, where nothing else holds a rig
+lock, a whole install and check into a temporary lock folder.
+"""
+
+import datetime, os, shutil, subprocess, sys
+
+import pytest
+
+LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(LOCK_DIR, "scripts", "fleet-install")
+sys.path.insert(0, LOCK_DIR)
+import rig as riglib  # noqa: E402
+
+COMMIT = "0123abc"
+WINDOWS = sys.platform == "win32"
+BASH = None if WINDOWS else shutil.which("bash")
+PWSH = shutil.which("powershell") if WINDOWS else shutil.which("pwsh")
+needs_bash = pytest.mark.skipif(not BASH, reason="the .sh scripts are for Linux and macOS")
+needs_pwsh = pytest.mark.skipif(not PWSH, reason="needs PowerShell (powershell on Windows, pwsh elsewhere)")
+
+# (hours, now): every kind of range rig.py's in_hours knows
+HOURS = [("22:00-06:00", "12:00"), ("22:00-06:00", "23:30"), ("22:00-06:00", "05:59"), ("22:00-06:00", "06:00"),
+	("22:00-06:00", "22:00"), ("08:00-09:00,18:00-19:00", "18:30"), ("08:00-09:00,18:00-19:00", "12:00"),
+	("9:00-17:00", "08:59"), ("any", "03:00")]
+
+
+def folder(tmp_path, commit=COMMIT):
+	"""~/rig-lock-<commit> as the README has it made: the lock's files and the scripts."""
+	d = tmp_path / "home" / ("rig-lock-" + commit)
+	d.mkdir(parents=True)
+	for name in riglib.FILES:
+		shutil.copy(os.path.join(LOCK_DIR, name), str(d / name))
+	for name in os.listdir(SCRIPTS):
+		shutil.copy(os.path.join(SCRIPTS, name), str(d / name))
+	return d
+
+
+def env(tmp_path, **kw):
+	e = dict(os.environ, RIG_ROOT=str(tmp_path / "root"), RIG_PERIOD="0.3", RIG_CPU="1000", RIG_IO="100000")
+	for name in ("RIG_JOB", "RIG_TAG", "RIG_LOGDIR", "RIG_STRICT", "RIG_OWNER", "RIG_CHECK_NOW"):
+		e.pop(name, None)
+	os.makedirs(e["RIG_ROOT"], exist_ok=True)
+	e.update(kw)
+	return e
+
+
+def sh(script, *a, env):
+	return subprocess.run([BASH, str(script)] + list(a), env=env, capture_output=True, text=True, timeout=120)
+
+
+def ps(script, *a, env):
+	return subprocess.run([PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)] + list(a), env=env,
+		capture_output=True, text=True, timeout=120)
+
+
+def inside(hours, now):
+	h, m = now.split(":")
+	return riglib.in_hours(hours, datetime.datetime(2026, 12, 9, int(h), int(m)))
+
+
+# Arguments: wrong ones exit 2 and change nothing
+
+WRONG_INSTALL = [(), (COMMIT,), (COMMIT, ""), ("2830157XYZ", "me"), ("ABCDEF0", "me"), ("abc", "me"), (COMMIT, "me", "more")]
+WRONG_CHECK = [(), ("not-a-commit",), (COMMIT, "--hours"), (COMMIT, "--hours", "25:00-06:00"),
+	(COMMIT, "--hours", "22-06"), (COMMIT, "--later")]
+# PowerShell itself answers a -Hours with no value (exit 1), and binds a second word to -Hours
+WRONG_CHECK_PS = [(), ("not-a-commit",), (COMMIT, "-Hours", "25:00-06:00"), (COMMIT, "-Hours", "22-06"),
+	(COMMIT, "later"), (COMMIT, "-Hours", "any", "more")]
+
+
+@needs_bash
+@pytest.mark.parametrize("a", WRONG_INSTALL)
+def test_install_sh_refuses_wrong_arguments(tmp_path, a):
+	d = folder(tmp_path)
+	r = sh(d / "install.sh", *a, env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2, r.stdout + r.stderr
+	assert not os.listdir(str(tmp_path / "root"))
+
+
+@needs_bash
+@pytest.mark.parametrize("a", WRONG_CHECK)
+def test_check_sh_refuses_wrong_arguments(tmp_path, a):
+	d = folder(tmp_path)
+	r = sh(d / "check.sh", *a, env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2, r.stdout + r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("script", ["install.sh", "check.sh"])
+def test_sh_refuses_a_folder_named_for_another_commit(tmp_path, script):
+	d = folder(tmp_path, "2830157")
+	r = sh(d / script, COMMIT, *(["me"] if script == "install.sh" else []), env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2
+	assert "not rig-lock-" + COMMIT in r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("hours,now", HOURS)
+def test_check_sh_test_hours_mean_what_they_mean_to_rig_py(tmp_path, hours, now):
+	# Outside the hours: PENDING, exit 75, nothing run. Inside: on to rig.py, here a Python that isn't there
+	d = folder(tmp_path)
+	r = sh(d / "check.sh", COMMIT, "--hours", hours, env=env(tmp_path, RIG_CHECK_NOW=now, RIG_PYTHON=str(tmp_path / "none")))
+	if inside(hours, now):
+		assert r.returncode == 3 and "FAILED" in r.stdout, r.stdout + r.stderr
+	else:
+		assert r.returncode == 75 and "PENDING: %s is outside" % now in r.stdout, r.stdout + r.stderr
+
+
+@needs_pwsh
+@pytest.mark.parametrize("a", WRONG_INSTALL)
+def test_install_ps1_refuses_wrong_arguments(tmp_path, a):
+	d = folder(tmp_path)
+	r = ps(d / "install.ps1", *a, env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2, r.stdout + r.stderr
+	assert not os.listdir(str(tmp_path / "root"))
+
+
+@needs_pwsh
+@pytest.mark.parametrize("a", WRONG_CHECK_PS)
+def test_check_ps1_refuses_wrong_arguments(tmp_path, a):
+	d = folder(tmp_path)
+	r = ps(d / "check.ps1", *a, env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2, r.stdout + r.stderr
+
+
+@needs_pwsh
+@pytest.mark.parametrize("script", ["install.ps1", "check.ps1"])
+def test_ps1_refuses_a_folder_named_for_another_commit(tmp_path, script):
+	d = folder(tmp_path, "2830157")
+	r = ps(d / script, COMMIT, *(["me"] if script == "install.ps1" else []), env=env(tmp_path, RIG_PYTHON=sys.executable))
+	assert r.returncode == 2
+	assert "not rig-lock-" + COMMIT in r.stderr
+
+
+@needs_pwsh
+@pytest.mark.parametrize("hours,now", HOURS)
+def test_check_ps1_test_hours_mean_what_they_mean_to_rig_py(tmp_path, hours, now):
+	# Outside the hours: PENDING for the hours, exit 75. Inside: on to the rig, here held (a gpu.lock): PENDING for that
+	d = folder(tmp_path)
+	e = env(tmp_path, RIG_CHECK_NOW=now, RIG_PYTHON=sys.executable)
+	(tmp_path / "root" / "gpu.lock").write_text("someone 2026-12-09 12:00\n")
+	r = ps(d / "check.ps1", COMMIT, "-Hours", hours, env=e)
+	assert r.returncode == 75, r.stdout + r.stderr
+	if inside(hours, now):
+		assert "PENDING: gpu.lock exists" in r.stdout
+	else:
+		assert "PENDING: %s is outside" % now in r.stdout
+
+
+# A whole install and check, into a temporary lock folder
+
+def other_rig_py():
+	"""Whether another rig.py run, hold or install is running here: install refuses then (exit 75), as it should."""
+	if WINDOWS or not shutil.which("pgrep"):
+		return False
+	return subprocess.run(["pgrep", "-f", "[r]ig.py (run|hold|install)"], capture_output=True).returncode == 0
+
+
+@pytest.mark.alone
+@pytest.mark.skipif(other_rig_py(), reason="another rig.py run, hold or install is running (install refuses then)")
+@pytest.mark.skipif(not (BASH or (WINDOWS and PWSH)), reason="needs bash, or PowerShell on Windows")
+def test_install_then_check_in_hours(tmp_path):
+	d = folder(tmp_path)
+	e = env(tmp_path, RIG_PYTHON=sys.executable)
+	run, ext = (ps, ".ps1") if WINDOWS else (sh, ".sh")
+	r = run(d / ("install" + ext), COMMIT, "fleet-install test", env=e)
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "%s (said)" % COMMIT in (tmp_path / "root" / "RIG_INSTALLED").read_text()
+	hours = "-Hours" if WINDOWS else "--hours"
+	r = run(d / ("check" + ext), COMMIT, hours, "00:00-23:59", env=dict(e, RIG_CHECK_NOW="12:00"))
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "check exit 0" in r.stdout
+	assert "RIG_" in (d / "check-logs" / "check.rig.log").read_text()
