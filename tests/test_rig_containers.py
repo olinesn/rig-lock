@@ -30,6 +30,11 @@ def last(log):
 	return log.strip().splitlines()[-1].split(" ", 1)[1]
 
 
+def load_naming(log, *marks):
+	# the log's LOAD lines that name a process whose command line or container tag holds one of marks
+	return [l for l in log.splitlines() if " LOAD " in l and any(m in l for m in marks)]
+
+
 def fake(pid, cmd="sleep 9", ppid=1, start=None, job=None, kinds=(), ctr=None, client=False):
 	p = rig.Proc()
 	p.pid, p.ppid, p.sid, p.start, p.cpu, p.io = pid, ppid, None, start if start is not None else pid, 0.0, 0
@@ -351,6 +356,9 @@ def rig_run(tmp_path):
 	os.makedirs(env["RIG_ROOT"])
 
 	class Run:
+		def __init__(self):
+			self.env = env
+
 		def __call__(self, *args):
 			return subprocess.run([sys.executable, RIG] + list(args), env=env, cwd=str(tmp_path), capture_output=True,
 				text=True, timeout=180)
@@ -439,3 +447,52 @@ def test_a_docker_build_the_job_runs_is_the_jobs(rig_run, tmp_path):
 		assert "LOAD" not in log and last(log).startswith("RIG_CLEAN"), log
 	finally:
 		subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+
+
+def ended(pid):
+	# whether a process has ended (gone, or a zombie no one has waited for yet)
+	try:
+		with open("/proc/%d/stat" % pid) as f:
+			return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+	except OSError:
+		return True
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux")
+def test_rig_pys_podman_events_ends_with_it_however_it_ends(tmp_path, rig_run):
+	# rig.py follows podman's events with a podman events of its own for the whole run. Killed (SIGKILL, the OOM
+	# killer), rig.py can't end it; it must end with rig.py all the same, or it runs on for good and the next runs count
+	# its CPU as load outside their job (on GitHub's runners, 0.6 cores at a time, after test_rig.py's killed rig.py).
+	# A podman stands in for Podman's: its events take a busy core (at most 20 s, should it outlive the test)
+	d = tmp_path
+	(d / "bin").mkdir()
+	(d / "bin" / "podman").write_text("\n".join([
+		"#!/bin/sh",
+		'case "$1" in',
+		"events) echo $$ >> %s/events; exec timeout 20 sh -c 'while :; do :; done' ;;" % d,
+		"ps) echo '[]' ;;",
+		"*) exit 1 ;;",
+		"esac", ""]))
+	os.chmod(str(d / "bin" / "podman"), 0o755)
+	rig_run.env["PATH"] = "%s:%s" % (d / "bin", rig_run.env.get("PATH", "/usr/bin:/bin"))
+	started = d / "started"
+	r = rig_run.popen("run", "tester", "killed", "--", "sh", "-c", "touch %s; sleep 2" % started)
+	t = time.monotonic() + 60
+	while not started.exists() and r.poll() is None and time.monotonic() < t:
+		time.sleep(0.05)
+	assert started.exists(), "the job didn't start"
+	helper = int((d / "events").read_text().split()[0])
+	assert not ended(helper)
+	r.kill()
+	r.wait()
+	t = time.monotonic() + 5
+	while not ended(helper) and time.monotonic() < t:
+		time.sleep(0.05)
+	assert ended(helper), "the killed rig.py's podman events runs on"
+	# The next run (once the killed one's job has ended) has its own podman events, whose busy core is rig.py's: no
+	# LOAD line names a podman's, its own or the killed run's
+	r2 = rig_run("run", "tester", "next", "--", "sleep", "2")
+	log = rig_run.log("next")
+	assert r2.returncode == 0, r2.stdout + r2.stderr + log
+	assert "podman's (podman events)" in log, log
+	assert not load_naming(log, "while :") and last(log).startswith("RIG_CLEAN"), log
