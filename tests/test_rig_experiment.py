@@ -12,6 +12,7 @@ LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this r
 RIG = os.path.join(LOCK_DIR, "rig.py")
 sys.path.insert(0, LOCK_DIR)
 import rig  # noqa: E402
+from conftest import interpreter  # noqa: E402
 
 # rig.py looks at the whole machine (every process on it, its CPU and disk load): these tests run with no
 # other test beside them (conftest.py, 'alone')
@@ -232,5 +233,7 @@ def test_a_device_opened_outside_the_test_stops_it(run, tmp_path):
 		other.kill()
 	assert p.returncode == 75, out
 	log = run.log("cam")
-	assert "RIG_STOPPED at the machine by python" in log and "started outside the test, using the camera (pid %d)" % other.pid in log, log
+	# Named as rig.py sees it: on a macOS framework build, Python (conftest.interpreter)
+	name = os.path.basename(interpreter())
+	assert "RIG_STOPPED at the machine by %s started outside" % name in log and "started outside the test, using the camera (pid %d)" % other.pid in log, log
 	assert "using the camera" in (run.root / "PAUSE").read_text()
