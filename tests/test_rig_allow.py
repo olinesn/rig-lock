@@ -191,7 +191,7 @@ def test_a_run_under_an_override_logs_it_and_runs_clean(run):
 	assert "daytime override until" in log and "approved NXT box check" in log and "by planner" in log, log
 	assert log.strip().splitlines()[-1].split(" ", 1)[1].startswith("RIG_CLEAN"), log
 	assert (run.root / "ALLOW").exists()  # a clean run leaves it for the next one in the window
-	r = run("allow", "--end")
+	r = run("allow", "--end", "--for", "tester")  # its own override: a bare --end is the one for any owner
 	assert r.returncode == 0 and not (run.root / "ALLOW").exists(), r.stdout + r.stderr
 	r = run("run", "tester", "ended", "--", sys.executable, "-c", "pass")
 	assert r.returncode == 75 and "outside the hours" in r.stdout, r.stdout + r.stderr
