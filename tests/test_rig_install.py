@@ -300,6 +300,30 @@ def test_rig_processes_on_macos_are_pythons(monkeypatch):
 
 # Whole runs
 
+OTHERS_WAIT = "rig.py install: not now, other rig.py processes run or wait"
+
+
+@runs
+def test_install_refuses_a_real_rig_py_waiting_whole_run(tmp_path):
+	# A real process whose command line is a rig.py run's, found by the machine-wide scan (not a mocked
+	# rig_processes): install says which and exits 75, and installs nothing. It names no RIG_ROOT, yet counts.
+	root = tmp_path / "root"
+	env = dict(os.environ, RIG_ROOT=str(root), RIG_LOCK="file", RIG_OWNER="tester")
+	env.pop("RIG_JOB", None)
+	decoy = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.stdout.write('up\\n'); sys.stdout.flush(); "
+		"time.sleep(60)", "rig.py", "run", "decoy", "t1", "--", "x"], stdout=subprocess.PIPE, text=True)
+	try:
+		assert decoy.stdout.readline() == "up\n"
+		r = subprocess.run([sys.executable, RIG, "install", "--allow-dirty"], env=env, cwd=str(tmp_path),
+			capture_output=True, text=True, timeout=120)
+	finally:
+		decoy.kill()
+		decoy.wait()
+	assert r.returncode == 75 and OTHERS_WAIT in r.stdout, r.stdout + r.stderr
+	assert "\n    %d " % decoy.pid in r.stdout, r.stdout  # its command line follows, cut at 150 characters
+	assert not (root / "rig.py").exists()
+
+
 @runs
 def test_status_and_every_rig_log_say_the_version(tmp_path):
 	root = tmp_path / "root"
@@ -314,6 +338,13 @@ def test_status_and_every_rig_log_say_the_version(tmp_path):
 	r = rig("install", "--check")
 	assert r.returncode == 3, r.stdout + r.stderr
 	r = rig("install", "--allow-dirty")  # this checkout may have uncommitted changes
+	if r.returncode == 75 and OTHERS_WAIT in r.stdout:
+		# rig.py install looks at every rig.py on the machine, whatever its RIG_ROOT, and refuses while one runs
+		# or waits (test_install_refuses_a_real_rig_py_waiting_whole_run). On a shared machine that is often so,
+		# e.g. other sessions waiting in line for the rig this test run holds: they wait for us, so waiting for
+		# them would never end.
+		assert not (root / "rig.py").exists(), r.stdout + r.stderr
+		pytest.skip("rig.py install refused, as it must, while other rig.py processes run or wait here:\n" + r.stdout)
 	assert r.returncode == 0 and "installed rig.py %s" % riglib.version(LOCK_DIR) in r.stdout, r.stdout + r.stderr
 	installed = str(root / "rig.py")
 	r = rig("status", script=installed)
