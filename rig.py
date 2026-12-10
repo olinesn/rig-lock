@@ -194,6 +194,10 @@ unlock, a Remote Desktop connect, a logon), when anything outside it starts usin
 encoder or the trigger (campy, SpinView, a Python) or an ephys acquisition program starts (SpikeGLX, Open
 Ephys), or when quser shows a session in use; the log's last
 line is then RIG_STOPPED, run exits 75, and PAUSE keeps new tests away until 9 AM ("pause_until").
+`rig.py allow --until <time> --reason <why> [--for <owner>]` opens the hours for one stretch (at most
+12 h; RIG_ROOT/ALLOW) and lapses by itself, so nobody edits experiment.json and has to put it back; it waives
+the hours only (not PAUSE, the idle rule, a device in use or the banner), a stop ends it, each run started
+under it logs it, and `rig.py allow --end` ends it early.
 
 Installing and versions. Each machine runs one installed copy, in RIG_ROOT, which every
 script calls (a checkout can be on any branch or commit, and every lock user on a
@@ -3211,6 +3215,64 @@ def write_pause(cfg, how, now=None):
 	if read_pause(now) is None:
 		write_marker("PAUSE", until=pause_until(cfg, now), how=how, at=now.strftime("%Y-%m-%d %H:%M:%S"))
 
+# A daytime override (rig.py allow): ROOT/ALLOW lets tests start outside experiment.json's hours until a set
+# time, at most ALLOW_MAX ahead, and ends by itself then: nobody has to put anything back, so a run killed
+# mid-run (or a script whose finally never ran) can't leave the hours open. It waives the hours only: PAUSE,
+# the idle rule, a device or ephys program in use and the banner still apply, and a stop ends it.
+ALLOW_MAX = datetime.timedelta(hours=12)
+ALLOW_TIME = "%Y-%m-%d %H:%M:%S"
+
+def parse_until(text, now):
+	"""allow --until as a datetime: 'HH:MM' (today), 'YYYY-MM-DD HH:MM', or from now: '90m', '2h', '45s'.
+	ValueError unless it is after now and at most ALLOW_MAX ahead."""
+	text = (text or "").strip()
+	m = re.match(r"^(\d+)\s*([smh])$", text)
+	if m:
+		unit = {"s": "seconds", "m": "minutes", "h": "hours"}[m.group(2)]
+		t = now + datetime.timedelta(**{unit: int(m.group(1))})
+	elif re.match(r"^\d{1,2}:\d\d$", text):
+		h, mi = (int(x) for x in text.split(":"))
+		t = now.replace(hour=h, minute=mi, second=0, microsecond=0)  # ValueError past 23:59
+	else:
+		try:
+			t = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M")
+		except ValueError:
+			raise ValueError("not a time: %r (HH:MM today, YYYY-MM-DD HH:MM, or 90m, 2h from now)" % text) from None
+	if t <= now:
+		raise ValueError("%s has passed already" % t.strftime("%Y-%m-%d %H:%M"))
+	if t - now > ALLOW_MAX:
+		raise ValueError("%s is more than %d h from now: an override is for one stretch of tests, at most %d h" % (
+			t.strftime("%Y-%m-%d %H:%M"), ALLOW_MAX.total_seconds() // 3600, ALLOW_MAX.total_seconds() // 3600))
+	return t
+
+def write_allow(until, reason, who_for, by, now=None):
+	now = now or datetime.datetime.now()
+	write_marker("ALLOW", **{"until": until.strftime(ALLOW_TIME), "reason": reason, "for": who_for, "by": by, "at": now.strftime(ALLOW_TIME)})
+
+def read_allow(now):
+	"""The daytime override's fields while it is in force, else None. One whose 'until' has passed is removed;
+	one that can't be read opens nothing (and stays, for whoever wrote it to see)."""
+	text = marker("ALLOW")
+	if text is None:
+		return None
+	f = fields(text)
+	try:
+		ends = datetime.datetime.strptime(f.get("until", ""), ALLOW_TIME)
+	except ValueError:
+		return None
+	if now < ends:
+		return f
+	say("the daytime override has ended (%s): removed" % text)
+	remove_marker("ALLOW")
+	return None
+
+def allow_text(f):
+	return "daytime override until %s (%s; for %s; by %s at %s)" % (f.get("until"), f.get("reason") or "no reason given",
+		f.get("for") or "any", f.get("by") or "?", f.get("at") or "?")
+
+def allow_covers(f, owner):
+	return f.get("for", "any") in ("any", "", owner)
+
 QUSER = re.compile(r"^[ >](\S+)\s+(?:(\S+)\s+)?(\d+)\s+(\S+)\s+(\S+)\s+(\S.*?)\s*$")
 
 def idle_minutes(text):
@@ -3286,8 +3348,9 @@ def banner_shows(job, wait=15.0):
 		time.sleep(0.25)
 	return False
 
-def experiment_blockers(cfg, banner=True, now=None, allow=()):
-	"""(why a test may not start now, [] if it may; the sessions seen). allow: kinds --allow leaves out."""
+def experiment_blockers(cfg, banner=True, now=None, allow=(), owner=None):
+	"""(why a test may not start now, [] if it may; the sessions seen). allow: kinds --allow leaves out.
+	owner: the run's, for a daytime override (ALLOW) given for one owner only."""
 	now = now or datetime.datetime.now()
 	why = []
 	if "ephys" not in allow:
@@ -3296,7 +3359,12 @@ def experiment_blockers(cfg, banner=True, now=None, allow=()):
 			why.append("an ephys acquisition program is running (it may be recording): %s" % ", ".join(
 				"%s (pid %d)" % (name, pid) for pid, name in programs))
 	if not in_hours(cfg["hours"], now):
-		why.append("outside the hours tests may start (%s)" % cfg["hours"])
+		override = read_allow(now)
+		if override is None:
+			why.append("outside the hours tests may start (%s)" % cfg["hours"])
+		elif not allow_covers(override, owner):
+			why.append("outside the hours tests may start (%s), and the override is for %s, not %s" % (
+				cfg["hours"], override.get("for"), owner))
 	paused = read_pause(now)
 	if paused is not None:
 		why.append("tests are paused (%s)" % paused)
@@ -3416,7 +3484,7 @@ def cmd_run(args):
 	lock = make_lock(gpu)
 	if cfg:  # an experiment machine: a test starts only now or not at all, never waits in line
 		args.no_wait = True
-		why, _ = experiment_blockers(cfg, allow=allowed_kinds(args))
+		why, _ = experiment_blockers(cfg, allow=allowed_kinds(args), owner=args.owner)
 		if why:
 			say("rig.py run: not now on this experiment machine: %s" % "; ".join(why))
 			sys.exit(75)
@@ -3436,11 +3504,13 @@ def cmd_run(args):
 		wait_quiet(Watch(background=bg, allow=allowed_kinds(args), gpu=gpu,
 			partners=holders_but(gpu) if gpu is not None else None), args)
 		if cfg:  # again, now that the rig is ours; a STOP left from before is not for this run
-			why, found = experiment_blockers(cfg, allow=allowed_kinds(args))
+			why, found = experiment_blockers(cfg, allow=allowed_kinds(args), owner=args.owner)
 			if why:
 				say("rig.py run: not now on this experiment machine: %s" % "; ".join(why))
 				sys.exit(75)
 			remove_marker("STOP")
+			now = datetime.datetime.now()
+			override = None if in_hours(cfg["hours"], now) else read_allow(now)
 		log = logger(log_path(args, args.tag))
 		# The log's first line before the job starts: a run whose job ran has a log, even when rig.py
 		# is killed (SIGKILL) the moment RIG_BUSY names the job, and the log says nothing more then
@@ -3463,6 +3533,8 @@ def cmd_run(args):
 			log("the banner shows the test (pid %s)" % banner_pid())
 		if cfg:
 			log("experiment machine: %s" % ("; ".join(session_text(s) for s in found) or "nobody logged on"))
+			if override:
+				log("outside the hours tests may start (%s), under the %s" % (cfg["hours"], allow_text(override)))
 		# What the job leaves behind when its parent ends (Podman's conmon, a daemon that forks twice) stays in its tree
 		adopts = LINUX and become_subreaper()
 		proc = start_job(args.cmd, env, log)
@@ -3483,6 +3555,10 @@ def cmd_run(args):
 			write_pause(cfg, stopped)
 			remove_marker("STOP")
 			log("tests paused: %s" % read_pause(datetime.datetime.now()))
+			ended = marker("ALLOW")
+			if ended is not None:  # someone is at the machine: the owner's OK was for a window nobody needed
+				remove_marker("ALLOW")
+				log("daytime override ended by the stop: %s" % ended)
 		elif got[0]:
 			if closing.is_set():  # the console is closing: Windows ends rig.py in seconds, so no 30 s for the job
 				end_job(proc)
@@ -3636,6 +3712,9 @@ def cmd_status(args):
 		print("experiment machine: tests may start %s (now %s); %s; banner %s" % (cfg["hours"],
 			"inside" if in_hours(cfg["hours"], now) else "outside", "paused: %s" % paused if paused else "not paused",
 			"running (pid %d)" % banner if banner else "not running"))
+		override = read_allow(now)
+		if override:
+			print("    %s" % allow_text(override))
 		print("    sessions: %s" % ("can't tell (quser failed)" if found is None else
 			"; ".join(session_text(s) for s in found) or "nobody logged on"))
 	m = re.search(r"\bjob=(\S+)", info) if state == "held" else None
@@ -3731,6 +3810,31 @@ def cmd_break(args):
 		retry(os.remove, lock.path)
 	print("removed %s gpu.lock: %s" % ("a hand-written" if state == "hand" else "a stale", info))
 
+def cmd_allow(args):
+	cfg = experiment_config()
+	if cfg is None:
+		say("rig.py allow: not an experiment machine (no %s): its hours are not limited, so nothing to override" % (
+			os.path.join(ROOT, "experiment.json")))
+		sys.exit(2)
+	if args.end:
+		text = marker("ALLOW")
+		remove_marker("ALLOW")
+		say("daytime override ended: %s" % text if text is not None else "there was no daytime override")
+		return
+	if not args.until or not (args.reason or "").strip():
+		say("rig.py allow: --until and --reason are both needed (or --end)")
+		sys.exit(2)
+	now = datetime.datetime.now()
+	try:
+		until = parse_until(args.until, now)
+	except ValueError as e:
+		say("rig.py allow: --until %s" % e)
+		sys.exit(2)
+	by = args.owner or os.environ.get("RIG_OWNER") or "unnamed"
+	write_allow(until, args.reason.strip(), args.only or "any", by, now)
+	say("tests may start outside the hours (%s) until %s; PAUSE, the idle rule and the banner still apply. %s" % (
+		cfg["hours"], until.strftime("%Y-%m-%d %H:%M:%S"), allow_text(read_allow(now) or {})))
+
 def main(argv=None):
 	# First, so that a rig.py watching a run can tell this one is a rig.py however it was started (over ssh)
 	mark_self(((sys.argv[1:] if argv is None else argv) or ["?"])[0])
@@ -3765,6 +3869,13 @@ def main(argv=None):
 	p.add_argument("--allow-dirty", action="store_true", help="install uncommitted changes to the lock's files")
 	p.add_argument("--allow-older", action="store_true", help="install a commit older than the installed one")
 	p.add_argument("--commit", help="the commit the files are from, when --from is a copy, not a git checkout")
+	p = sub.add_parser("allow", help="on an experiment machine: let tests start outside its hours until a set time "
+		"(a daytime override that ends by itself)")
+	p.add_argument("--until", help="when it ends: HH:MM (today), 'YYYY-MM-DD HH:MM', or from now: 90m, 2h; at most 12 h ahead")
+	p.add_argument("--reason", help="why (whose OK, for what test); it goes in each run's log")
+	p.add_argument("--for", dest="only", help="only runs with this owner (default: any owner)")
+	p.add_argument("--owner", help="who gives it (default RIG_OWNER)")
+	p.add_argument("--end", action="store_true", help="end the override now")
 	for name in ("run", "hold"):
 		p = sub.add_parser(name)
 		limits(p)
@@ -3791,7 +3902,7 @@ def main(argv=None):
 	if args.action == "run" and args.cmd[:1] == ["--"]:
 		args.cmd = args.cmd[1:]
 	{"status": cmd_status, "run": cmd_run, "hold": cmd_hold, "break": cmd_break, "version": cmd_version,
-		"install": cmd_install}[args.action](args)
+		"install": cmd_install, "allow": cmd_allow}[args.action](args)
 
 if __name__ == "__main__":
 	main()

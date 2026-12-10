@@ -276,7 +276,9 @@ The Mac starts a test on the Tower only when all of these hold:
 - **No camera or recording in use**, checked the same way as on the other rigs, and **no ephys acquisition program
   running** (SpikeGLX, Open Ephys), recording or not (below).
 - **The hour is inside the machine's allowed window.** Decided 2026-11-05: nights only, 10 PM to 6 AM, every day
-  (`experiment.json`'s `hours`).
+  (`experiment.json`'s `hours`). A daytime test needs your OK each time; for the stretch you approve, `rig.py allow
+  --until <time> --reason <why>` opens the hours and lapses by itself (at most 12 h), so nobody edits `hours` and has
+  to put them back (added 2026-12-10, after a test killed mid-run left the hours open).
 - **Tests aren't paused** (see below).
 
 ### Seeing that a test is running
