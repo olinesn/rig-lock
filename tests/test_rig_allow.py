@@ -222,3 +222,60 @@ def test_allow_is_refused_where_it_means_nothing_or_too_long(run):
 	r = run("allow", "--until", "10m", "--reason", "x")
 	assert r.returncode == 2 and "not an experiment machine" in r.stdout + r.stderr, r.stdout + r.stderr
 	assert not (run.root / "ALLOW").exists()
+
+
+# One override per owner (--for). On 2026-12-10 two sessions each had the owner's OK for a daytime run on the same
+# experiment PC: the second's rig.py allow replaced the first's override, and its allow --end removed it, 40
+# minutes early. Each override is now its own line in ALLOW, and allow and allow --end touch only their own
+
+def test_overrides_for_two_owners_both_hold(root):
+	rig.write_allow(datetime.datetime(2026, 12, 10, 17, 30), "campy check", "campy-aim", "planner", NOON)
+	rig.write_allow(datetime.datetime(2026, 12, 10, 12, 15), "install check", "install-check", "installer", NOON)
+	assert rig.experiment_blockers(NIGHTS, now=NOON, owner="campy-aim")[0] == []
+	assert rig.experiment_blockers(NIGHTS, now=NOON, owner="install-check")[0] == []
+	why = rig.experiment_blockers(NIGHTS, now=NOON, owner="someone-else")[0]
+	assert why and "outside the hours" in why[0] and "campy-aim" in why[0] and "install-check" in why[0]
+	# One lapses; the other holds, and stays in the file
+	later = datetime.datetime(2026, 12, 10, 12, 20)
+	assert rig.experiment_blockers(NIGHTS, now=later, owner="campy-aim")[0] == []
+	assert "outside the hours" in rig.experiment_blockers(NIGHTS, now=later, owner="install-check")[0][0]
+	assert [o["for"] for o in rig.read_allow(later)] == ["campy-aim"]
+	# The same owner's allow renews its own override, not a second one
+	rig.write_allow(datetime.datetime(2026, 12, 10, 16, 0), "shorter", "campy-aim", "planner", later)
+	assert [(o["for"], o["until"]) for o in rig.read_allow(later)] == [("campy-aim", "2026-12-10 16:00:00")]
+
+
+@runs
+def test_one_sessions_allow_end_leaves_anothers_override(run):
+	# Today's sequence: campy-aim's override, then an install check's own override, run and allow --end
+	r = run("allow", "--until", "40m", "--reason", "campy dev check", "--for", "campy-aim", "--owner", "campy-aim")
+	assert r.returncode == 0, r.stdout + r.stderr
+	r = run("allow", "--until", "15m", "--reason", "install check", "--for", "install-check", "--owner", "installer")
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "campy-aim" in run("status").stdout and "install-check" in run("status").stdout
+	r = run("run", "install-check", "check", "--", sys.executable, "-c", "pass")
+	assert r.returncode == 0, r.stdout + r.stderr
+	r = run("allow", "--end", "--for", "install-check")
+	assert r.returncode == 0 and "install-check" in r.stdout, r.stdout + r.stderr
+	assert "campy-aim" in r.stdout  # it says whose override still holds
+	r = run("run", "campy-aim", "rigcheck", "--", sys.executable, "-c", "pass")
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "under the daytime override until" in run.log("rigcheck") and "campy dev check" in run.log("rigcheck")
+	r = run("run", "install-check", "again", "--", sys.executable, "-c", "pass")
+	assert r.returncode == 75 and "outside the hours" in r.stdout, r.stdout + r.stderr
+	r = run("allow", "--end", "--all")
+	assert r.returncode == 0 and not (run.root / "ALLOW").exists(), r.stdout + r.stderr
+
+
+@runs
+def test_a_stop_ends_every_override(run):
+	assert run("allow", "--until", "10m", "--reason", "a", "--for", "tester").returncode == 0
+	assert run("allow", "--until", "10m", "--reason", "b", "--for", "other").returncode == 0
+	p = run.popen("run", "tester", "stopped2", "--", sys.executable, "-c", "import time; time.sleep(60)")
+	run.until_held(p)
+	run.quser.write_text(QUSER.format(idle="."))
+	out, _ = p.communicate(timeout=60)
+	assert p.returncode == 75, out
+	log = run.log("stopped2")
+	assert log.count("daytime override ended by the stop") == 2, log
+	assert not (run.root / "ALLOW").exists()
