@@ -197,7 +197,8 @@ line is then RIG_STOPPED, run exits 75, and PAUSE keeps new tests away until 9 A
 `rig.py allow --until <time> --reason <why> [--for <owner>]` opens the hours for one stretch (at most
 12 h; RIG_ROOT/ALLOW) and lapses by itself, so nobody edits experiment.json and has to put it back; it waives
 the hours only (not PAUSE, the idle rule, a device in use or the banner), a stop ends it, each run started
-under it logs it, and `rig.py allow --end` ends it early.
+under it logs it, and `rig.py allow --end [--for <owner>]` ends it early. Each owner's override (--for, or
+any owner) is its own line in ALLOW: allow and allow --end touch only their own (--end --all ends every one).
 
 Installing and versions. Each machine runs one installed copy, in RIG_ROOT, which every
 script calls (a checkout can be on any branch or commit, and every lock user on a
@@ -3218,7 +3219,10 @@ def write_pause(cfg, how, now=None):
 # A daytime override (rig.py allow): ROOT/ALLOW lets tests start outside experiment.json's hours until a set
 # time, at most ALLOW_MAX ahead, and ends by itself then: nobody has to put anything back, so a run killed
 # mid-run (or a script whose finally never ran) can't leave the hours open. It waives the hours only: PAUSE,
-# the idle rule, a device or ephys program in use and the banner still apply, and a stop ends it.
+# the idle rule, a device or ephys program in use and the banner still apply, and a stop ends it. ALLOW holds
+# one override per owner ("for", a run's owner, or any), a line each: two sessions with the owner's OK for runs
+# of their own each have one, and allow and allow --end touch only their own (on 2026-12-10, with one
+# override for the whole machine, one session's allow --end ended another's 40 minutes early).
 ALLOW_MAX = datetime.timedelta(hours=12)
 ALLOW_TIME = "%Y-%m-%d %H:%M:%S"
 
@@ -3245,33 +3249,85 @@ def parse_until(text, now):
 			t.strftime("%Y-%m-%d %H:%M"), ALLOW_MAX.total_seconds() // 3600, ALLOW_MAX.total_seconds() // 3600))
 	return t
 
-def write_allow(until, reason, who_for, by, now=None):
-	now = now or datetime.datetime.now()
-	write_marker("ALLOW", **{"until": until.strftime(ALLOW_TIME), "reason": reason, "for": who_for, "by": by, "at": now.strftime(ALLOW_TIME)})
-
-def read_allow(now):
-	"""The daytime override's fields while it is in force, else None. One whose 'until' has passed is removed;
-	one that can't be read opens nothing (and stays, for whoever wrote it to see)."""
-	text = marker("ALLOW")
-	if text is None:
-		return None
-	f = fields(text)
+def allow_ends(f):
+	"""An override's end, or None if its 'until' can't be read (such a line opens nothing)."""
 	try:
-		ends = datetime.datetime.strptime(f.get("until", ""), ALLOW_TIME)
+		return datetime.datetime.strptime(f.get("until", ""), ALLOW_TIME)
 	except ValueError:
 		return None
-	if now < ends:
-		return f
-	say("the daytime override has ended (%s): removed" % text)
-	remove_marker("ALLOW")
-	return None
+
+def allow_for(f):
+	return f.get("for") or "any"
+
+def allow_lines():
+	"""ALLOW's lines, as they are."""
+	return [line.strip() for line in (marker("ALLOW") or "").splitlines() if line.strip()]
+
+def write_allow_lines(lines):
+	"""ALLOW as these lines, whole or not at all; no lines, no file. Called inside guarded(ALLOW)."""
+	if not lines:
+		remove_marker("ALLOW")
+		return
+	path = os.path.join(ROOT, "ALLOW")
+	tmp = "%s.%d.tmp" % (path, os.getpid())
+	with open(tmp, "w", encoding="utf-8") as f:
+		f.write("".join(line + "\n" for line in lines))
+	retry(os.replace, tmp, path)
+
+def allow_line(**kv):
+	return "; ".join("%s=%s" % (k, str(v).replace(";", ",").replace("\n", " ")) for k, v in kv.items())
+
+def read_allow(now):
+	"""The daytime overrides in force now, as field dicts in ALLOW's order. Lines whose time has passed are removed
+	(the file with the last of them); a line that can't be read opens nothing, and stays for whoever wrote it to see."""
+	lines = allow_lines()
+	if not lines:
+		return []
+	if any(allow_ends(fields(line)) is not None and allow_ends(fields(line)) <= now for line in lines):
+		with guarded(os.path.join(ROOT, "ALLOW")):
+			lines, keep = allow_lines(), []
+			for line in lines:
+				ends = allow_ends(fields(line))
+				if ends is not None and ends <= now:
+					say("the daytime override has ended (%s): removed" % line)
+				else:
+					keep.append(line)
+			if keep != lines:
+				write_allow_lines(keep)
+			lines = keep
+	return [f for f in map(fields, lines) if allow_ends(f) is not None]
+
+def write_allow(until, reason, who_for, by, now=None):
+	"""Add the override for who_for's runs, or renew it: an override for another owner stays as it is.
+	The override it replaces (its line), or None."""
+	now = now or datetime.datetime.now()
+	new = allow_line(**{"until": until.strftime(ALLOW_TIME), "reason": reason, "for": who_for, "by": by,
+		"at": now.strftime(ALLOW_TIME)})
+	with guarded(os.path.join(ROOT, "ALLOW")):
+		lines = allow_lines()
+		mine = [line for line in lines if allow_for(fields(line)) == who_for]
+		write_allow_lines([line for line in lines if line not in mine] + [new])
+	return mine[0] if mine else None
+
+def end_allow(who_for=None):
+	"""End the override for who_for's runs (every override: None); the lines ended."""
+	with guarded(os.path.join(ROOT, "ALLOW")):
+		lines = allow_lines()
+		ended = [line for line in lines if who_for is None or allow_for(fields(line)) == who_for]
+		write_allow_lines([line for line in lines if line not in ended])
+	return ended
 
 def allow_text(f):
 	return "daytime override until %s (%s; for %s; by %s at %s)" % (f.get("until"), f.get("reason") or "no reason given",
-		f.get("for") or "any", f.get("by") or "?", f.get("at") or "?")
+		allow_for(f), f.get("by") or "?", f.get("at") or "?")
 
 def allow_covers(f, owner):
-	return f.get("for", "any") in ("any", "", owner)
+	return allow_for(f) in ("any", owner)
+
+def allow_for_run(overrides, owner):
+	"""The override a run of owner's starts under: the one for that owner, else one for any; None if none."""
+	return next((f for f in overrides if allow_for(f) == owner), None) or next(
+		(f for f in overrides if allow_for(f) == "any"), None)
 
 QUSER = re.compile(r"^[ >](\S+)\s+(?:(\S+)\s+)?(\d+)\s+(\S+)\s+(\S+)\s+(\S.*?)\s*$")
 
@@ -3359,12 +3415,12 @@ def experiment_blockers(cfg, banner=True, now=None, allow=(), owner=None):
 			why.append("an ephys acquisition program is running (it may be recording): %s" % ", ".join(
 				"%s (pid %d)" % (name, pid) for pid, name in programs))
 	if not in_hours(cfg["hours"], now):
-		override = read_allow(now)
-		if override is None:
+		overrides = read_allow(now)
+		if not overrides:
 			why.append("outside the hours tests may start (%s)" % cfg["hours"])
-		elif not allow_covers(override, owner):
-			why.append("outside the hours tests may start (%s), and the override is for %s, not %s" % (
-				cfg["hours"], override.get("for"), owner))
+		elif allow_for_run(overrides, owner) is None:
+			why.append("outside the hours tests may start (%s), and the %s for %s, not %s" % (cfg["hours"],
+				"override is" if len(overrides) == 1 else "overrides are", " and ".join(map(allow_for, overrides)), owner))
 	paused = read_pause(now)
 	if paused is not None:
 		why.append("tests are paused (%s)" % paused)
@@ -3510,7 +3566,7 @@ def cmd_run(args):
 				sys.exit(75)
 			remove_marker("STOP")
 			now = datetime.datetime.now()
-			override = None if in_hours(cfg["hours"], now) else read_allow(now)
+			override = None if in_hours(cfg["hours"], now) else allow_for_run(read_allow(now), args.owner)
 		log = logger(log_path(args, args.tag))
 		# The log's first line before the job starts: a run whose job ran has a log, even when rig.py
 		# is killed (SIGKILL) the moment RIG_BUSY names the job, and the log says nothing more then
@@ -3555,9 +3611,7 @@ def cmd_run(args):
 			write_pause(cfg, stopped)
 			remove_marker("STOP")
 			log("tests paused: %s" % read_pause(datetime.datetime.now()))
-			ended = marker("ALLOW")
-			if ended is not None:  # someone is at the machine: the owner's OK was for a window nobody needed
-				remove_marker("ALLOW")
+			for ended in end_allow():  # someone is at the machine: every OK was for a time nobody needed it
 				log("daytime override ended by the stop: %s" % ended)
 		elif got[0]:
 			if closing.is_set():  # the console is closing: Windows ends rig.py in seconds, so no 30 s for the job
@@ -3712,8 +3766,7 @@ def cmd_status(args):
 		print("experiment machine: tests may start %s (now %s); %s; banner %s" % (cfg["hours"],
 			"inside" if in_hours(cfg["hours"], now) else "outside", "paused: %s" % paused if paused else "not paused",
 			"running (pid %d)" % banner if banner else "not running"))
-		override = read_allow(now)
-		if override:
+		for override in read_allow(now):
 			print("    %s" % allow_text(override))
 		print("    sessions: %s" % ("can't tell (quser failed)" if found is None else
 			"; ".join(session_text(s) for s in found) or "nobody logged on"))
@@ -3817,10 +3870,18 @@ def cmd_allow(args):
 			os.path.join(ROOT, "experiment.json")))
 		sys.exit(2)
 	if args.end:
-		text = marker("ALLOW")
-		remove_marker("ALLOW")
-		say("daytime override ended: %s" % text if text is not None else "there was no daytime override")
+		who = None if args.all else (args.only or "any")
+		ended = end_allow(who)
+		for line in ended:
+			say("daytime override ended: %s" % line)
+		if not ended:
+			say("there was no daytime override%s" % ("" if who is None else " for " + who))
+		for f in read_allow(datetime.datetime.now()):
+			say("still in force: %s" % allow_text(f))
 		return
+	if args.all:
+		say("rig.py allow: --all is for --end")
+		sys.exit(2)
 	if not args.until or not (args.reason or "").strip():
 		say("rig.py allow: --until and --reason are both needed (or --end)")
 		sys.exit(2)
@@ -3831,9 +3892,14 @@ def cmd_allow(args):
 		say("rig.py allow: --until %s" % e)
 		sys.exit(2)
 	by = args.owner or os.environ.get("RIG_OWNER") or "unnamed"
-	write_allow(until, args.reason.strip(), args.only or "any", by, now)
-	say("tests may start outside the hours (%s) until %s; PAUSE, the idle rule and the banner still apply. %s" % (
-		cfg["hours"], until.strftime("%Y-%m-%d %H:%M:%S"), allow_text(read_allow(now) or {})))
+	who = args.only or "any"
+	replaced = write_allow(until, args.reason.strip(), who, by, now)
+	say("%s's runs may start outside the hours (%s) until %s; PAUSE, the idle rule and the banner still apply" % (
+		"any owner" if who == "any" else who, cfg["hours"], until.strftime("%Y-%m-%d %H:%M:%S")))
+	if replaced:
+		say("it replaces the override for %s that was there: %s" % (who, replaced))
+	for f in read_allow(now):
+		say(("this: " if allow_for(f) == who else "also in force: ") + allow_text(f))
 
 def main(argv=None):
 	# First, so that a rig.py watching a run can tell this one is a rig.py however it was started (over ssh)
@@ -3873,9 +3939,11 @@ def main(argv=None):
 		"(a daytime override that ends by itself)")
 	p.add_argument("--until", help="when it ends: HH:MM (today), 'YYYY-MM-DD HH:MM', or from now: 90m, 2h; at most 12 h ahead")
 	p.add_argument("--reason", help="why (whose OK, for what test); it goes in each run's log")
-	p.add_argument("--for", dest="only", help="only runs with this owner (default: any owner)")
+	p.add_argument("--for", dest="only", help="only runs with this owner (default: any owner). Each owner's override is "
+		"its own: another --for's stays as it is")
 	p.add_argument("--owner", help="who gives it (default RIG_OWNER)")
-	p.add_argument("--end", action="store_true", help="end the override now")
+	p.add_argument("--end", action="store_true", help="end the override now: the one for --for's owner (or for any owner)")
+	p.add_argument("--all", action="store_true", help="with --end: end every override, whoever's")
 	for name in ("run", "hold"):
 		p = sub.add_parser(name)
 		limits(p)
