@@ -13,6 +13,7 @@ LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this r
 RIG = os.path.join(LOCK_DIR, "rig.py")
 sys.path.insert(0, LOCK_DIR)
 import rig  # noqa: E402
+from conftest import interpreter  # noqa: E402
 
 # rig.py looks at the whole machine (every process on it, its CPU and disk load): these tests run with no
 # other test beside them (conftest.py, 'alone')
@@ -201,6 +202,11 @@ def test_waiting_ignores_background_but_not_strict(tmp_path):
 
 # Whole runs (Linux)
 
+# A desktop Mac's own programs (a browser, the window server, Spotlight) take a core or two between them: there
+# the limit is 3 cores and the background program spins 4; elsewhere the limit is half a core and it spins one
+SPINS, LIMIT = (4, "3") if sys.platform == "darwin" else (1, "0.5")
+
+
 @pytest.fixture
 def run(tmp_path):
 	env = dict(os.environ, RIG_ROOT=str(tmp_path / "root"), RIG_PERIOD="0.3", RIG_CPU="1000", RIG_IO="100000")
@@ -208,7 +214,7 @@ def run(tmp_path):
 		env.pop(name, None)
 	os.makedirs(env["RIG_ROOT"])
 	spin = tmp_path / "bgspin"  # a program with a name of its own: python, under another name
-	os.symlink(sys.executable, str(spin))
+	os.symlink(interpreter(), str(spin))
 
 	class Run:
 		root = tmp_path / "root"
@@ -237,14 +243,11 @@ def run(tmp_path):
 def test_a_listed_program_within_its_ceiling(run):
 	# Other programs' noise on the test machine must not count here: only the background verdict is tested
 	run.background({"processes": [{"name": "bgspin", "cpu": 8, "io": 100000}], "share": 1.0})
-	# A desktop Mac's own programs (a browser, the window server) take about a core between them: there the
-	# limit is 3 cores, and the background program spins 4
-	cores, limit = (4, "3") if sys.platform == "darwin" else (1, "0.5")
-	spins = [run.spin(6) for _ in range(cores)]
+	spins = [run.spin(6) for _ in range(SPINS)]
 	try:
 		time.sleep(0.5)
 		t = time.monotonic()
-		r = run("--cpu", limit, "--load-looks", "1000", "--load-share", "1", "tester", "bg", "--", "sleep", "2")
+		r = run("--cpu", LIMIT, "--load-looks", "1000", "--load-share", "1", "tester", "bg", "--", "sleep", "2")
 		assert r.returncode == 0, r.stdout + r.stderr
 		assert time.monotonic() - t < 5  # it didn't wait for the background program
 	finally:
@@ -262,10 +265,10 @@ def test_a_listed_program_above_its_ceiling_and_strict(run):
 	for tag, extra in (("over", []), ("strict", ["--strict"])):
 		if tag == "strict":
 			run.background({"processes": [{"name": "bgspin", "cpu": 8, "io": 100000}], "share": 1.0})
-		r = run.popen("--cpu", "0.5", *extra, "tester", tag, "--", "sleep", "3")
+		r = run.popen("--cpu", LIMIT, *extra, "tester", tag, "--", "sleep", "3")
 		time.sleep(1.0)  # the run has started; then the program starts
-		spin = run.spin(1.5)
-		spin.wait()
+		for spin in [run.spin(1.5) for _ in range(SPINS)]:
+			spin.wait()
 		assert r.wait(30) == 0
 		log = run.log(tag)
 		assert last(log).startswith("RIG_CONTAMINATED") and " load " in last(log), log
