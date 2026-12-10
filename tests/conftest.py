@@ -1,4 +1,4 @@
-import contextlib, os, subprocess
+import contextlib, os, subprocess, sys, sysconfig
 
 import pytest
 
@@ -55,3 +55,17 @@ def no_process_left_running():
 	# for ever, and every rig.py install on the machine refuses to run beside it
 	with processes_ended():
 		yield
+
+
+def interpreter():
+	"""The program that runs Python code when sys.executable starts, which is the name rig.py sees for it (its
+	command line's first word, or on macOS ps's program). A macOS framework build's sys.executable (Homebrew's,
+	python.org's, the Command Line Tools') is a launcher that starts the interpreter inside Python.app in its
+	place, with that path as its command's first word, whatever the launcher was called: its process is named
+	Python, and a link to the launcher can't give it another name, as a link to the interpreter can."""
+	if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+		app = os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS")
+		found = os.listdir(app) if os.path.isdir(app) else []
+		if len(found) == 1:
+			return os.path.join(app, found[0])
+	return sys.executable
