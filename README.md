@@ -17,6 +17,7 @@ It was part of [campy](https://github.com/olinesn/campy), as `bench/rig.py`, unt
 | `tests/` | the tests (`pytest tests`) |
 | `scripts/fleet-install/` | installing one commit on every machine, from copied files, and checking each (its `README.md`) |
 | `docs/rig-fleet.md` | design notes for updating and checking a fleet of rigs (a proposal, on hold) |
+| `hooks/` | a Claude Code hook that keeps Claude sessions' heavy runs under the lock ([below](#the-claude-code-hook)), and `install.sh`, which links it |
 
 ## Installing it on a machine
 
@@ -26,6 +27,29 @@ git clone https://github.com/olinesn/rig-lock.git
 /usr/bin/python3 rig-lock/rig.py install --owner <you>        # Windows: the 64-bit Python that RIG_PYTHON names
 ```
 `rig.py version` says which version a copy is and whether it is the installed one; `rig.py install --check` only compares. To update, `git pull` and install again. Copies installed from a campy checkout before the move keep working as they are, and `rig.py install` from a checkout of this repository replaces them like any update. [Which version a machine runs](#how-it-works) and how `install` keeps a running test safe are below.
+
+## The Claude Code hook
+
+`hooks/rig-lock-check.py` is a Claude Code `PreToolUse` hook for the Mac that several Claude sessions share. It refuses a Bash command that starts a heavy run outside a rig lock and says how to run it under one:
+- **on the Mac:** SpikeGLX, Bonsai and anything under Wine, Open Ephys, Kilosort, keypoint-MoSeq, DAS checks, test suites (pytest, LUCID's), benchmarks, builds and model runs, outside `~/sleap-bench/rig.sh run ... -- <command>`;
+- **on a lab machine with its own lock** (EVO-X2, Jetson, vm-oline, ChronicRecord, DoublePoke, and the ones `rig-hosts.txt` lists): such a run started over `ssh`, or a runner script copied there with `scp`/`rsync`, unless the command or the script names `rig_guard`, `rig.py`, `rig.sh` or `gpu_submit`;
+- **on the Windows lab PCs** (ChronicRecord, DoublePoke, vm-oline, and the ones `rig-hosts.txt` marks `win`): any python over `ssh` outside a rig job, since their `rig.py` counts any `python.exe` as GPU use (`rig.py status`, `python --version` and PowerShell probes stay allowed).
+
+A command that is light, or must run outside the lock, passes with `# rig: skip <why>` anywhere in it. Off macOS, or without `~/sleap-bench/rig.py`, the hook does nothing, and any error in it lets the command run. `python3 hooks/rig-lock-check.py --self-test` checks it against its cases; `tests/test_hook.py` runs that in CI.
+
+The lab machines' other names stay out of this public repository. `~/.claude/hooks/rig-hosts.txt`, beside the live hook, lists them: one `~/.ssh/config` host name per line, `win` after a Windows lab PC's, `#` for comments. Without it only the machines named above are judged; `install.sh` says so.
+```
+# ~/.claude/hooks/rig-hosts.txt
+my-linux-box
+my-windows-pc win
+```
+
+To install it, link the live path to the main checkout's copy (not a worktree's, which is removed with its session); `~/.claude/settings.json` keeps running `/usr/bin/python3 -I "$HOME/.claude/hooks/rig-lock-check.py"`:
+```
+hooks/install.sh            # refuses if the live file differs from this copy; --force keeps it as .bak-<time>
+hooks/install.sh --check    # says whether it is linked here
+```
+The live hook is then whatever this checkout has checked out, so keep it on `main`.
 
 ## Tests
 ```
