@@ -563,8 +563,8 @@ def cmdline(p):
 
 # Other rig.py processes, by their markers (Windows). A python.exe counts as on the GPU unless it is another
 # rig.py, which rig_windows.classify knows by its command line; but a rig.py at the desktop can't read the
-# command line of a python.exe started over ssh (elevated) or by another user. On the ChronicRecord PC on
-# 2026-11-20, a `rig.py status` run over ssh every 10 min was logged FOREIGN 11 times against one 2 h run.
+# command line of a python.exe started over ssh (elevated) or by another user. On a Dell Pro Max Slim FCS1250
+# on 2026-11-20, a `rig.py status` run over ssh every 10 min was logged FOREIGN 11 times against one 2 h run.
 # So every rig.py marks itself as it starts: a file ROOT/rig-processes/<pid>-<start> (start as the process
 # table gives it, so a reused pid has no marker), which a watching rig.py lists at every look. A marker
 # stays after its rig.py ends (a watcher may judge a python.exe it held back only at its next look: Watch.holds)

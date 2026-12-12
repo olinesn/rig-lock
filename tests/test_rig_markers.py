@@ -2,7 +2,7 @@
 
 A python.exe counts as on the GPU unless it is another rig.py, which rig.py knew only by its command
 line; but a rig.py at the desktop can't read the command line of a python.exe started over ssh
-(elevated) or by another user. On the ChronicRecord PC (2026-11-20) a `rig.py status` run over ssh
+(elevated) or by another user. On a Dell Pro Max Slim FCS1250 (2026-11-20) a `rig.py status` run over ssh
 every 10 min was counted against a 2 h run 11 times. Now every rig.py marks itself in
 RIG_ROOT/rig-processes as it starts (mark_self), a watching rig.py exempts a marked python.exe
 (rig_windows.classify), and one it can't tell yet is held back a few seconds, never exempted
