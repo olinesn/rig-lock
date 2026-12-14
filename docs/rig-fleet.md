@@ -263,7 +263,7 @@ the lock and `experiment.json` like the Tower (tests may start 8 PM to 9 AM, aft
 until 9 AM). Its recordings can run overnight with nobody at it, and none of the devices the lock knew (GPU, encoder,
 FLIR cameras, trigger COM ports) shows one. So `rig.py` counts an **ephys acquisition program** as in use, by its
 process name (`SpikeGLX*.exe`, `open-ephys*.exe`): while one runs, no test starts there, and one starting during a
-test stops it. The same rule covers the ChronicRecord PC (a Dell Pro Max Slim FCS1250 with a OneBox), whose panel
+test stops it. The same rule covers a Dell Pro Max Slim FCS1250 with a OneBox, whose panel
 records beside SpikeGLX and so takes the rig with `RIG_ALLOW=ephys` (docs/development.md, "Timing tests on a shared
 machine").
 
