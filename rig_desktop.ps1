@@ -21,6 +21,7 @@
 #   <tag>.<run>.out   the run's output       <tag>.<run>.err  its errors        <tag>.rig.log  rig.py's log
 #   <tag>.<run>.done  written last, whatever happened: run=<run>, exit=<code>, why=, verdict=<the rig log's last
 #                     line, if this run wrote one>, panel=, started=, ended=
+#   (off Windows, with -Here, a panel started again writes to <tag>.<run>.panel-<pid>.out and .err)
 # The done file is named by the run's id, so a waiter can't take an older run's for this one's. Inside the task:
 #   - the PAUSE and lock checks again, then (-ClosePanel) the panel is closed: each python.exe whose command line
 #     matches -Panel;
@@ -322,13 +323,24 @@ function SplitCommandLine([string]$cl) {
 	if ($i -lt 0) { return $cl, '' }
 	$cl.Substring(0, $i), $cl.Substring($i + 1).Trim()
 }
-function StartAgain($p) {
+function StartAgain($p, [string]$outBase) {
 	# the panel, started again as it was: its program with the rest of its command line
 	$exe, $rest = SplitCommandLine $p.CommandLine
 	if ($p.Path) { $exe = $p.Path }
 	$a = @{ FilePath = $exe; PassThru = $true; WorkingDirectory = [Environment]::GetFolderPath('UserProfile') }
 	if ($rest) { $a.ArgumentList = $rest }
-	if ($OnWindows) { $a.WindowStyle = 'Minimized' }
+	if ($OnWindows) {
+		$a.WindowStyle = 'Minimized'  # its own console window, as it had
+	} else {
+		# Off Windows a process started here would keep this one's output open, and whoever reads it (ssh, a test)
+		# would wait until the panel ends. Its output goes to files beside the run's instead, opened by sh, which then
+		# becomes the panel (exec, same process): PowerShell's own redirection would pipe it through this process,
+		# and the panel's next line after this one ends would find the pipe broken.
+		$sh = 'o=$1 e=$2; shift 2; exec "$@" </dev/null >>"$o" 2>>"$e"'
+		$a.FilePath = '/bin/sh'
+		$a.ArgumentList = ((@('-c', $sh, 'sh', "$outBase.out", "$outBase.err", $exe) | ForEach-Object { Quote $_ }) -join ' ') +
+			$(if ($rest) { " $rest" } else { '' })
+	}
 	(Start-Process @a).Id
 }
 function StopTree([int]$id) {
@@ -348,8 +360,9 @@ function SetEnv([hashtable]$vars) {
 function Verdict([string]$path, [datetime]$since) {
 	$f = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
 	if (-not $f -or $f.LastWriteTime -lt $since.AddSeconds(-2)) { return 'none (this run wrote no rig log)' }
-	$last = @(Get-Content -LiteralPath $path | Where-Object { $_ -match '^RIG_' }) | Select-Object -Last 1
-	if ($last) { $last } else { 'none (the rig log has no RIG_ line: rig.py was ended outright)' }
+	# rig.py puts the time first on each line: "23:41:07 RIG_CLEAN (...)"; the verdict is the line without it
+	$last = @(Get-Content -LiteralPath $path | Where-Object { $_ -match '^(\d\d:\d\d:\d\d )?RIG_[A-Z]' }) | Select-Object -Last 1
+	if ($last) { $last -replace '^\d\d:\d\d:\d\d ', '' } else { 'none (the rig log has no RIG_ line: rig.py was ended outright)' }
 }
 
 function Invoke-Run([string]$requestPath) {
@@ -433,7 +446,7 @@ function Invoke-Run([string]$requestPath) {
 		if ($old) { [void](SetEnv $old) }
 		foreach ($c in $closed) {
 			try {
-				$id = StartAgain $c
+				$id = StartAgain $c "$base.panel-$($c.Id)"
 				Say "the panel started again: process $id"
 				$panelText += "; started again ($id)"
 			} catch {

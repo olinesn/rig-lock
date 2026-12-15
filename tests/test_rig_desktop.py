@@ -348,8 +348,12 @@ def test_the_panel_is_closed_for_the_run_and_started_again(desk):
 	desk.script.write_text("$gone = -not (Get-Process -Id %d -ErrorAction SilentlyContinue)\n"
 		"\"panel gone: $gone\" | Set-Content -LiteralPath '%s'\n" % (p.pid, seen))
 	try:
+		t0 = time.monotonic()
 		r = desk("-Here", "-ClosePanel")
 		assert r.returncode == 0, out(r)
+		# whoever started it has its answer while the panel it started again still runs (the fake one runs 120 s): the
+		# panel doesn't keep rig_desktop.ps1's output open, which would hold an ssh session until the panel ends
+		assert time.monotonic() - t0 < 60, out(r)
 		assert seen.read_text().strip() == "panel gone: True"
 		assert p.poll() is not None
 		t0 = time.monotonic()
