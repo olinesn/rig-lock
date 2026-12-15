@@ -11,6 +11,7 @@ import pytest
 
 LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(LOCK_DIR, "scripts", "fleet-install")
+WAITER = os.path.join(LOCK_DIR, "scripts", "rig-desktop-wait.sh")
 sys.path.insert(0, LOCK_DIR)
 import rig as riglib  # noqa: E402
 
@@ -28,13 +29,14 @@ HOURS = [("22:00-06:00", "12:00"), ("22:00-06:00", "23:30"), ("22:00-06:00", "05
 
 
 def folder(tmp_path, commit=COMMIT):
-	"""~/rig-lock-<commit> as the README has it made: the lock's files and the scripts."""
+	"""~/rig-lock-<commit> as the README has it made: the lock's files, the scripts and the desktop runs' waiter."""
 	d = tmp_path / "home" / ("rig-lock-" + commit)
 	d.mkdir(parents=True)
 	for name in riglib.FILES:
 		shutil.copy(os.path.join(LOCK_DIR, name), str(d / name))
 	for name in os.listdir(SCRIPTS):
 		shutil.copy(os.path.join(SCRIPTS, name), str(d / name))
+	shutil.copy(WAITER, str(d / "rig-desktop-wait.sh"))
 	return d
 
 
@@ -150,6 +152,60 @@ def test_check_ps1_test_hours_mean_what_they_mean_to_rig_py(tmp_path, hours, now
 		assert "PENDING: %s is outside" % now in r.stdout
 
 
+# The waiter for rig_desktop.ps1's runs: install.sh puts it in the lock's folder once rig.py install has installed the
+# lock. Here rig.py is a stand-in Python that exits with RIG_TEST_INSTALL_EXIT, and nothing runs (a stand-in pgrep)
+
+FAKE_PYTHON = """#!/bin/bash
+echo "$*" >> "$RIG_TEST_CALLS"
+[ "$2" = install ] && exit "${RIG_TEST_INSTALL_EXIT:-0}"
+exit 0
+"""
+
+
+def stand_ins(tmp_path, install_exit):
+	bin_dir = tmp_path / "bin"
+	bin_dir.mkdir()
+	for name, text in (("python", FAKE_PYTHON), ("pgrep", "#!/bin/sh\nexit 1\n")):
+		(bin_dir / name).write_text(text)
+		(bin_dir / name).chmod(0o755)
+	return env(tmp_path, RIG_PYTHON=str(bin_dir / "python"), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+		RIG_TEST_CALLS=str(tmp_path / "calls.txt"), RIG_TEST_INSTALL_EXIT=str(install_exit))
+
+
+@needs_bash
+def test_install_sh_puts_the_waiter_in_the_lock_s_folder(tmp_path):
+	d = folder(tmp_path)
+	e = stand_ins(tmp_path, 0)
+	installed = tmp_path / "root" / "rig-desktop-wait.sh"
+	installed.write_text("# an older waiter\n")
+	r = sh(d / "install.sh", COMMIT, "me", env=e)
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "rig-desktop-wait.sh installed: %s" % installed in r.stdout
+	assert installed.read_bytes() == open(WAITER, "rb").read()
+	assert os.access(str(installed), os.X_OK)
+	assert not (tmp_path / "root" / "rig-desktop-wait.sh.new").exists()
+
+
+@needs_bash
+@pytest.mark.parametrize("install_exit", [75, 1])
+def test_install_sh_leaves_the_waiter_when_rig_py_install_does_not_install(tmp_path, install_exit):
+	# 75: the rig was busy, and nothing may change; 1: rig.py install failed
+	d = folder(tmp_path)
+	r = sh(d / "install.sh", COMMIT, "me", env=stand_ins(tmp_path, install_exit))
+	assert r.returncode == install_exit, r.stdout + r.stderr
+	assert not os.listdir(str(tmp_path / "root"))
+
+
+@needs_bash
+def test_install_sh_refuses_a_folder_without_the_waiter(tmp_path):
+	d = folder(tmp_path)
+	(d / "rig-desktop-wait.sh").unlink()
+	r = sh(d / "install.sh", COMMIT, "me", env=stand_ins(tmp_path, 0))
+	assert r.returncode == 2, r.stdout + r.stderr
+	assert "no rig-desktop-wait.sh" in r.stderr
+	assert not (tmp_path / "calls.txt").exists() and not os.listdir(str(tmp_path / "root"))
+
+
 # A whole install and check, into a temporary lock folder
 
 def other_rig_py():
@@ -169,6 +225,11 @@ def test_install_then_check_in_hours(tmp_path):
 	r = run(d / ("install" + ext), COMMIT, "fleet-install test", env=e)
 	assert r.returncode == 0, r.stdout + r.stderr
 	assert "%s (said)" % COMMIT in (tmp_path / "root" / "RIG_INSTALLED").read_text()
+	# The lock's version is its eight files' alone, whatever else is in its folder (on Linux and macOS, the waiter)
+	assert riglib.version(str(tmp_path / "root")) == riglib.version(LOCK_DIR)
+	assert "version: %s" % riglib.version(LOCK_DIR) in (tmp_path / "root" / "RIG_INSTALLED").read_text()
+	if not WINDOWS:
+		assert (tmp_path / "root" / "rig-desktop-wait.sh").read_bytes() == open(WAITER, "rb").read()
 	hours = "-Hours" if WINDOWS else "--hours"
 	r = run(d / ("check" + ext), COMMIT, hours, "00:00-23:59", env=dict(e, RIG_CHECK_NOW="12:00"))
 	assert r.returncode == 0, r.stdout + r.stderr
