@@ -376,8 +376,15 @@ def starts(mark):
 	return [int(line.split()[1]) for line in mark.read_text().splitlines() if line.startswith("started ")]
 
 
-def end_panels(mark):
-	for pid in starts(mark)[1:]:  # the ones rig_desktop.ps1 started
+def end_panels(desk, mark, p):
+	"""Ends every panel the test had: its own (p), and each one rig_desktop.ps1 started again, which its done file
+	names even before that panel has noted its start. On Windows a python.exe left running counts as GPU use to
+	rig.py, which would refuse later tests' runs (75)."""
+	p.kill()
+	pids = set(starts(mark)[1:]) if mark.exists() else set()
+	for done in desk.jobs.glob("*.done"):
+		pids.update(int(n) for n in re.findall(r"started again \((\d+)\)", done.read_text()))
+	for pid in pids:
 		try:
 			os.kill(pid, 9 if not WINDOWS else 15)
 		except OSError:
@@ -445,7 +452,7 @@ def test_the_panel_is_closed_for_the_run_and_started_again(desk):
 		# no panel.json names it, so it can't be asked: ended outright
 		assert f["panel"].startswith("closed (%d, ended outright: no panel.json names it); started again (" % p.pid), f
 	finally:
-		end_panels(mark)
+		end_panels(desk, mark, p)
 
 
 @pytest.mark.alone
@@ -471,7 +478,7 @@ def test_the_panel_is_closed_by_its_own_close_and_started_again(desk):
 			time.sleep(0.2)
 		assert len(starts(mark)) == 2, "the panel wasn't started again"
 	finally:
-		end_panels(mark)
+		end_panels(desk, mark, p)
 
 
 @pytest.mark.alone
@@ -494,7 +501,7 @@ def test_a_panel_that_is_busy_says_no_and_nothing_runs(desk, mode, said):
 		if mode != "aiming":
 			assert "POST /close" not in mark.read_text()  # not even asked to close: it would close once its copies are done
 	finally:
-		p.kill()
+		end_panels(desk, mark, p)
 
 
 @pytest.mark.alone
@@ -511,7 +518,7 @@ def test_a_run_ends_at_its_time_limit_and_still_starts_the_panel_and_writes_its_
 		assert "started again" in f["panel"], f
 		assert "not reached" not in (desk.jobs / ("t.%s.out" % run_id(r))).read_text()
 	finally:
-		end_panels(mark)
+		end_panels(desk, mark, p)
 
 
 # The task's own checks (-InTask), for what can change between the start and the task
@@ -561,6 +568,7 @@ def test_the_task_checks_again_before_it_touches_anything(desk, case):
 		if case == "paused":
 			assert (desk.root / "PAUSE").read_bytes() == pause  # never lifted
 	finally:
+		end_panels(desk, mark, p)
 		if hold:
 			hold.kill()
 			hold.wait()
