@@ -1,7 +1,7 @@
 #!/bin/bash
 # install.sh <commit> <owner>: install the rig lock from this folder on a Linux or macOS machine.
 #
-# This folder is ~/rig-lock-<commit>: the lock's seven files copied from that commit of olinesn/rig-lock, and
+# This folder is ~/rig-lock-<commit>: the lock's eight files copied from that commit of olinesn/rig-lock, and
 # this script (README.md here). It refuses, changing nothing (exit 75), while the rig is held or a rig.py run,
 # hold or install runs or waits, checked without starting Python; then runs rig.py install --commit <commit>,
 # which takes the rig without waiting and refuses the same way.

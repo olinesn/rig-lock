@@ -206,8 +206,9 @@ any owner) is its own line in ALLOW: allow and allow --end touch only their own 
 
 Installing and versions. Each machine runs one installed copy, in RIG_ROOT, which every
 script calls (a checkout can be on any branch or commit, and every lock user on a
-machine must run the same lock). Its version is a short hash of the seven files (rig.py,
-rig_windows.py, rig_macos.py, rig_guard.sh, rig_guard.ps1, rig_hold.ps1, rig_banner.ps1) with line endings ignored, so the
+machine must run the same lock). Its version is a short hash of the eight files (rig.py,
+rig_windows.py, rig_macos.py, rig_guard.sh, rig_guard.ps1, rig_hold.ps1, rig_banner.ps1, rig_desktop.ps1) with line
+endings ignored, so the
 same commit shows the same version on every machine; status (its second line) and every
 rig.log say it. To
 update, run the checkout's own copy: python <checkout>/rig.py install. It takes the rig
@@ -278,7 +279,8 @@ NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no console flashin
 JOBS = {}  # Windows: {job name: rig_windows.Job} of the job rig.py runs
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The lock's files: installed together, and hashed together into its version
-FILES = ("rig.py", "rig_windows.py", "rig_macos.py", "rig_guard.sh", "rig_guard.ps1", "rig_hold.ps1", "rig_banner.ps1")
+FILES = ("rig.py", "rig_windows.py", "rig_macos.py", "rig_guard.sh", "rig_guard.ps1", "rig_hold.ps1", "rig_banner.ps1",
+	"rig_desktop.ps1")
 # The kinds macOS gives rig.py no way to see (rig_macos.py), unless RIG_EXTRA names a file as one
 UNWATCHED = ({"gpu", "encoder", "camera"} - set(EXTRA.values())) if MACOS else set()
 STAMP = "RIG_INSTALLED"

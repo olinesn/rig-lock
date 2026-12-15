@@ -27,12 +27,13 @@ hosts in ~/.claude/hooks/rig-hosts.txt; not a Slurm cluster, whose jobs Slurm qu
   - scp/rsync of a runner script (.ps1 .sh .bash .bat .cmd) to the host: what the script runs, and the scripts it
     starts, as above.
 Such a run is under the lock when the text names it: rig_guard (the first line of a script that takes the lock by
-itself), rig.py, rig.sh, vm-oline's gpu_submit/gpu_hold. A comment line does not count.
+itself), rig.py, rig.sh, rig_desktop (which runs a script at a Windows PC's desktop under rig.py run), vm-oline's
+gpu_submit/gpu_hold. A comment line does not count.
 
 On the Windows lab PCs (WIN_HOSTS: ChronicRecord, DoublePoke, vm-oline, and the hosts rig-hosts.txt marks `win`) rig.py counts any python.exe outside a job as
 GPU use, so an ssh command there that runs python at all (python, python.exe, py, a venv's python or $Py /
 $env:RIG_PYTHON: with -c, -m, a script or its input) is refused unless it runs inside a rig job: a script whose code
-dot-sources rig_guard.ps1 (or a script that starts one), `rig.py run`/`hold`, vm-oline's gpu_submit/gpu_hold. Naming only `rig.py status` does not
+dot-sources rig_guard.ps1 (or a script that starts one), `rig.py run`/`hold`, rig_desktop.ps1, vm-oline's gpu_submit/gpu_hold. Naming only `rig.py status` does not
 excuse it; `rig.py status` itself, `python --version`, `py -0` and PowerShell probes stay allowed.
 
 The lab machines' other names stay out of the repository this hook lives in: ~/.claude/hooks/rig-hosts.txt (HOSTS_FILE)
@@ -78,9 +79,9 @@ WIN_HOSTS = {"chronicrecord", "doublepoke", "vm-oline"}
 # This Mac's other lab machines: one host name per line, `win` after a Windows lab PC's, # comments
 HOSTS_FILE = os.path.expanduser("~/.claude/hooks/rig-hosts.txt")
 # Text that puts a run on a lab machine under its lock
-GUARD = re.compile(r"rig_guard|rig\.py|rig\.sh|rig_hold|gpu_submit|gpu_hold", re.I)
+GUARD = re.compile(r"rig_guard|rig\.py|rig\.sh|rig_hold|rig_desktop|gpu_submit|gpu_hold", re.I)
 # ... as a job (for python on a Windows lab PC, `rig.py status` is not enough)
-JOB = re.compile(r"rig_guard|rig\.(?:py|sh)\b[^\n;&|]*?\s(?:run|hold)\b|rig_hold|gpu_submit|gpu_hold", re.I)
+JOB = re.compile(r"rig_guard|rig\.(?:py|sh)\b[^\n;&|]*?\s(?:run|hold)\b|rig_hold|rig_desktop|gpu_submit|gpu_hold", re.I)
 PYTHON = re.compile(r"^(?:python[\d.]*w?|pyw?)$")
 RUNNERS = (".ps1", ".sh", ".bash", ".bat", ".cmd")
 SCRIPT_REF = re.compile(r"[\w.-]+\.(?:ps1|sh|bash|bat|cmd)\b", re.I)
@@ -1029,6 +1030,10 @@ def file_cases():
 		({"n/npuprobe.ps1": "Get-PnpDevice -FriendlyName *NPU* | Format-List\nTest-Path C:\\npu\\venv\\Scripts\\python.exe\n"},
 			nq % "npuprobe.ps1", False),
 		({"n/npucheck.ps1": probe}, "scp npucheck.ps1 chronicrecord:D:/n/", False),  # a copy alone: unchanged
+		# a script rig_desktop.ps1 runs at the desktop: it runs under rig.py run
+		({"n/npudesk.ps1": probe}, "ssh chronicrecord 'powershell -NoProfile -ExecutionPolicy Bypass -File "
+			"C:\\campy_data\\live\\rig_desktop.ps1 -Script D:\\n\\npudesk.ps1 -Tag npu -Owner me -ClosePanel'", False),
+		({"n/npudesk.ps1": probe}, nq % "npudesk.ps1", True),
 		# a LUC3D test: the marker does not excuse it (4th item: the folder the command runs in)
 		(luc, "node tests/test-x.mjs  # rig: skip a 2 s test", True, "luc"),
 		(luc, "node tests/test-x.mjs", True, "luc"),

@@ -27,10 +27,10 @@ By kind. Fill in each machine's test hours: `any` where tests may start whenever
 
 ## The procedure, on each machine
 
-1. **Copy** the lock's seven files from the commit (`rig.py`, `rig_windows.py`, `rig_macos.py`, `rig_guard.sh`, `rig_guard.ps1`, `rig_hold.ps1`, `rig_banner.ps1`) and this folder's two scripts for the machine's OS into a folder `rig-lock-<commit>`, then copy that folder to the machine's home folder (`scp -r`). From a checkout of this repository, the scripts from `main`:
+1. **Copy** the lock's eight files from the commit (`rig.py`, `rig_windows.py`, `rig_macos.py`, `rig_guard.sh`, `rig_guard.ps1`, `rig_hold.ps1`, `rig_banner.ps1`, `rig_desktop.ps1`) and this folder's two scripts for the machine's OS into a folder `rig-lock-<commit>`, then copy that folder to the machine's home folder (`scp -r`). From a checkout of this repository, the scripts from `main`:
    ```
    mkdir rig-lock-<commit>
-   for f in rig.py rig_windows.py rig_macos.py rig_guard.sh rig_guard.ps1 rig_hold.ps1 rig_banner.ps1; do git show <commit>:$f > rig-lock-<commit>/$f; done
+   for f in rig.py rig_windows.py rig_macos.py rig_guard.sh rig_guard.ps1 rig_hold.ps1 rig_banner.ps1 rig_desktop.ps1; do git show <commit>:$f > rig-lock-<commit>/$f; done
    for f in install.sh check.sh; do git show main:scripts/fleet-install/$f > rig-lock-<commit>/$f; done    # Windows: install.ps1 check.ps1
    ```
 2. **Install**, when the rig is free: `bash ~/rig-lock-<commit>/install.sh <commit> "<you>"`, or on Windows `powershell -NoProfile -ExecutionPolicy Bypass -File $HOME\rig-lock-<commit>\install.ps1 <commit> "<you>"`. Exit 75 means the rig was busy and nothing changed: try again later. It prints the installed version (`rig.py status`'s second line) and where the old files were backed up.

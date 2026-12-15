@@ -1,6 +1,6 @@
 # install.ps1 <commit> <owner>: install the rig lock from this folder on a Windows machine.
 #
-# This folder is $HOME\rig-lock-<commit>: the lock's seven files copied from that commit of olinesn/rig-lock, and
+# This folder is $HOME\rig-lock-<commit>: the lock's eight files copied from that commit of olinesn/rig-lock, and
 # this script (README.md here). It refuses, changing nothing (exit 75), while the rig is held (a gpu.lock), checked
 # without starting Python, since on a held rig any python.exe counts as a foreign GPU user; then runs
 # rig.py install --commit <commit>, which takes the rig without waiting and refuses the same way.
