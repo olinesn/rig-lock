@@ -54,7 +54,49 @@ def test_self_test_passes_every_case():
 	assert r.returncode == 0, r.stdout + r.stderr
 	m = re.search(r"^(\d+) of (\d+) cases right$", r.stdout, re.M)
 	assert m and m.group(1) == m.group(2), r.stdout
-	assert int(m.group(2)) >= 139  # the cases it had when it came into this repository
+	assert int(m.group(2)) >= 168  # 139 when it came into this repository; 29 more for LUC3D tests and the marker
+
+
+def make_luc3d(root):
+	"""A LUC3D checkout by its layout: index.html, pose/, ui/, tests/e2e/."""
+	for d in ("pose", "ui", os.path.join("tests", "e2e")):
+		(root / d).mkdir(parents=True)
+	(root / "index.html").write_text("")
+	return root
+
+
+def decision(hook, monkeypatch, tmp_path, command, cwd):
+	"""What the hook's main() prints for a Bash command run in cwd, as if on this Mac with rig.py installed."""
+	import io, json
+	rig = tmp_path / "rig"
+	rig.mkdir(exist_ok=True)
+	(rig / "rig.py").write_text("")
+	monkeypatch.setattr(hook, "RIG", str(rig))
+	monkeypatch.setattr(hook.sys, "platform", "darwin")
+	monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps({"tool_name": "Bash",
+		"tool_input": {"command": command}, "cwd": str(cwd)})))
+	out = io.StringIO()
+	monkeypatch.setattr(hook.sys, "stdout", out)
+	hook.main()
+	return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue() else None
+
+
+def test_marker_does_not_excuse_a_luc3d_test_and_the_refusal_says_why(hook, monkeypatch, tmp_path):
+	luc = make_luc3d(tmp_path / "luc3d")
+	d = decision(hook, monkeypatch, tmp_path, "node tests/test-node-label-hits.mjs  # rig: skip a 2 s test", luc)
+	assert d["permissionDecision"] == "deny"
+	why = d["permissionDecisionReason"]
+	assert "tests/test-node-label-hits.mjs" in why and "does not excuse" in why
+	assert "rig.sh run --log-dir <folder> <session name> <tag> -- <command>" in why
+	assert "All LUCID (LUC3D) testing" in why
+	# inside the lock, and its server on its own, it passes; elsewhere the marker still works
+	assert decision(hook, monkeypatch, tmp_path, "~/sleap-bench/rig.sh run --log-dir l me t -- node tests/test-x.mjs", luc) is None
+	assert decision(hook, monkeypatch, tmp_path, "python3 server.py 8080", luc) is None
+	other = tmp_path / "other"
+	(other / "tests").mkdir(parents=True)
+	subprocess.run(["git", "init", "-q", str(other)], check=True)
+	assert decision(hook, monkeypatch, tmp_path, "node tests/test-x.mjs  # rig: skip quick", other) is None
+	assert decision(hook, monkeypatch, tmp_path, "node tests/test-x.mjs", other)["permissionDecision"] == "deny"
 
 
 @pytest.fixture
