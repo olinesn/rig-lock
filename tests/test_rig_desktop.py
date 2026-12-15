@@ -331,6 +331,11 @@ class Page(http.server.BaseHTTPRequestHandler):
 		self.Send(200, {"state": "recording" if mode == "recording" else "ready",
 			"copies": {"pending": 2 if mode == "copies" else 0, "jobs": [], "close_when_copied": False}})
 	def do_POST(self):
+		# the body read before anything is answered, as campy's panel does: on Windows a connection closed with its
+		# request's body unread is reset (and Windows PowerShell sends the body only after Expect: 100-continue)
+		size = int(self.headers.get("Content-Length") or 0)
+		if size > 0:
+			self.rfile.read(size)
 		if not self.Asked():
 			return self.Send(403, {"error": "wrong key"})
 		if mode == "aiming":
