@@ -4,12 +4,15 @@ Before it registers anything it refuses, each with its own exit code: outside th
 rig.py's line, tests paused, someone at the machine, a rig program running, a script that doesn't parse, nobody (or
 nobody clear) to run it as, a desktop run still running. These are run with -Check, which registers nothing. Then a
 run itself, with -Here (in the test's own process instead of a Task Scheduler task, which needs a logged-on desktop):
-it runs under rig.py run, closes the panel and starts it again, stops at its time limit, and always writes a done
-file named by the run's own id. Last, the task's own checks (-InTask): a PAUSE or a lock that appeared after the
-start, or another run, stops it before the panel is touched, and a PAUSE is never lifted.
+it runs under rig.py run, closes the panel as the panel's own Close does (a panel that is recording, aiming or
+copying says no, and nothing runs; one that doesn't answer is ended) and starts it again, stops at its time limit,
+and always writes a done file named by the run's own id. Last, the task's own checks (-InTask): a PAUSE, a lock or a
+rig program that appeared after the start, or another run, stops it before the panel is touched, and a PAUSE is never
+lifted.
 
 quser's table comes from a file (RIG_QUSER), the processes running from another (RIG_PROCESSES: pid, name, command
-line), and the time from RIG_DESKTOP_NOW. It needs PowerShell: powershell on Windows, pwsh elsewhere (skipped
+line), campy's panel.json from RIG_PANEL_JSON (a fake panel answers its page's /status.json and /close), and
+the time from RIG_DESKTOP_NOW. It needs PowerShell: powershell on Windows, pwsh elsewhere (skipped
 without it)."""
 
 import datetime, json, os, re, shutil, subprocess, sys, threading, time
@@ -53,7 +56,8 @@ class Desk:
 		self.procs = tmp_path / "procs.txt"
 		self.procs.write_text("")
 		self.env = dict(os.environ, RIG_ROOT=str(self.root), RIG_QUSER=str(self.quser), RIG_PROCESSES=str(self.procs),
-			RIG_DESKTOP_NOW=NOW, RIG_PERIOD="0.3", RIG_CPU="1000", RIG_IO="100000")
+			RIG_DESKTOP_NOW=NOW, RIG_PERIOD="0.3", RIG_CPU="1000", RIG_IO="100000",
+			RIG_PANEL_JSON=str(tmp_path / "panel.json"))  # never this computer's own
 		for k in ("RIG_JOB", "RIG_TAG", "RIG_OWNER", "RIG_NOWAIT", "RIG_LOGDIR", "RIG_STRICT", "RIG_PYTHON", "RIG_GPU",
 				"RIG_WHOLE", "RIG_ALLOW", "RIG_EXTRA"):
 			self.env.pop(k, None)
@@ -229,7 +233,7 @@ HOURS = [("22:00-06:00", "12:00"), ("22:00-06:00", "23:30"), ("22:00-06:00", "05
 def test_hours_mean_what_they_mean_to_rig_py(desk, hours, now):
 	h, m = now.split(":")
 	inside = riglib.in_hours(hours, datetime.datetime(2026, 12, 15, int(h), int(m)))
-	r = desk("-Check", "-Hours", hours, now="2026-12-15 " + now)
+	r = desk("-Check", "-Hours", hours, "-TimeLimit", "1", now="2026-12-15 " + now)  # the end: its own test
 	assert r.returncode == (0 if inside else 10), out(r)
 
 
@@ -240,10 +244,30 @@ def test_hours_mean_what_they_mean_to_rig_py(desk, hours, now):
 	("any", "08:45", True)])
 def test_an_experiment_machine_s_hours_end_30_minutes_early(desk, hours, now, starts):
 	(desk.root / "experiment.json").write_text(json.dumps({"hours": hours, "idle_minutes": 15}))
-	r = desk("-Check", now="2026-12-15 " + now)
+	r = desk("-Check", "-TimeLimit", "1", now="2026-12-15 " + now)  # the end: its own test
 	assert r.returncode == (0 if starts else 10), out(r)
 	if not starts:
 		assert "experiment.json's %s, ending 30 min early" % hours in r.stdout
+
+
+@pytest.mark.parametrize("hours,option,now,limit,left", [
+	("18:00-09:00", None, "07:00", "90", None), ("18:00-09:00", None, "07:00", "91", 90),
+	("18:00-09:00", None, "07:00", None, 90),  # the default time limit, 120 min
+	("18:00-09:00", None, "18:00", None, None), ("18:00-09:00", None, "08:29", "1", None),
+	(None, "22:00-06:00", "05:00", "60", None), (None, "22:00-06:00", "05:00", "61", 60),
+	(None, "22:00-00:00,00:00-06:00", "23:00", "420", None), (None, "22:00-00:00,00:00-06:00", "23:00", "421", 420),
+	(None, "00:00-12:00,12:00-00:00", "23:00", "5000", None), (None, "any", "08:45", "5000", None)])
+def test_a_run_must_be_able_to_end_within_the_hours(desk, hours, option, now, limit, left):
+	# its time limit from now ends within the hours (ranges that follow on from each other count as one)
+	if hours:
+		(desk.root / "experiment.json").write_text(json.dumps({"hours": hours, "idle_minutes": 15}))
+	args = (["-Hours", option] if option else []) + (["-TimeLimit", limit] if limit else [])
+	r = desk("-Check", *args, now="2026-12-15 " + now)
+	assert r.returncode == (0 if left is None else 10), out(r)
+	if left is not None:
+		assert "%d min from now: give -TimeLimit %d or less" % (left, left) in r.stdout, out(r)
+	if hours == "18:00-09:00" and left is not None:
+		assert "past the end of the hours at 8:30 AM" in r.stdout, out(r)
 
 
 def test_an_experiment_machine_s_idle_minutes(desk):
@@ -278,25 +302,77 @@ def test_powershell_refuses_unknown_arguments(desk, args):
 
 # A run (-Here: in this process rather than a Task Scheduler task)
 
-def fake_panel(desk, name="panel"):
-	"""A python process whose command line is the panel's: it writes 'started <pid>' to <name>.txt each time it
-	starts. Returns (its Popen, the file, its command line)."""
+FAKE_PANEL = r"""
+import http.server, json, os, sys, threading, time, urllib.parse
+mark, mode, info = sys.argv[3], sys.argv[4], sys.argv[5]
+KEY = "the-page-key-0123456789"
+def note(text):
+	with open(mark, "a") as f:
+		f.write(text + "\n")
+note("started %d" % os.getpid())
+class Page(http.server.BaseHTTPRequestHandler):
+	# campy's panel page, as rig_desktop.ps1 asks it: /status.json and /close, with the key (?t=)
+	def log_message(self, *args):
+		pass
+	def Send(self, code, body):
+		data = json.dumps(body).encode()
+		self.send_response(code)
+		self.send_header("Content-Type", "application/json")
+		self.send_header("Content-Length", str(len(data)))
+		self.end_headers()
+		self.wfile.write(data)
+	def Asked(self):
+		url = urllib.parse.urlparse(self.path)
+		note("%s %s" % (self.command, url.path))
+		return urllib.parse.parse_qs(url.query).get("t", [""])[0] == KEY
+	def do_GET(self):
+		if not self.Asked():
+			return self.Send(403, {"error": "wrong key"})
+		self.Send(200, {"state": "recording" if mode == "recording" else "ready",
+			"copies": {"pending": 2 if mode == "copies" else 0, "jobs": [], "close_when_copied": False}})
+	def do_POST(self):
+		if not self.Asked():
+			return self.Send(403, {"error": "wrong key"})
+		if mode == "aiming":
+			return self.Send(409, {"error": "campy-aim is open (Aim cameras): close it first"})
+		self.Send(200, {"ok": True})
+		threading.Timer(0.3, lambda: os._exit(0)).start()  # the panel closes
+if mode != "silent":
+	server = http.server.HTTPServer(("127.0.0.1", 0), Page)
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	with open(info, "w") as f:
+		json.dump({"pid": os.getpid(), "url": "http://127.0.0.1:%d/?t=%s" % (server.server_port, KEY)}, f)
+time.sleep(120)
+"""
+
+def fake_panel(desk, mode="silent", name="panel"):
+	"""A python process whose command line is the panel's. It writes 'started <pid>' to <name>.txt each time it
+	starts, and each request its page gets. silent: no page, no panel.json (as a panel that doesn't answer);
+	closes: idle, and closes when asked; recording, copies: its status says so; aiming: /close says no (409).
+	Returns (its Popen, the file)."""
 	mark = desk.tmp / (name + ".txt")
-	code = "import os,sys,time; f=open(sys.argv[3],'a'); f.write('started %d\\n' % os.getpid()); f.close(); time.sleep(120)"
-	argv = [sys.executable, "-c", code, "campy.session", "panel", str(mark)]
+	code = desk.tmp / "fake_panel.py"
+	code.write_text(FAKE_PANEL)
+	argv = [sys.executable, str(code), "campy.session", "panel", str(mark), mode, desk.env["RIG_PANEL_JSON"]]
 	p = subprocess.Popen(argv)
 	threading.Thread(target=p.wait, daemon=True).start()  # reaped as soon as it ends (no zombie for Get-Process)
 	t0 = time.monotonic()
-	while not (mark.exists() and mark.read_text().endswith("\n")):
+	while not (mark.exists() and mark.read_text().endswith("\n")) or (mode != "silent" and
+			not os.path.exists(desk.env["RIG_PANEL_JSON"])):
 		assert time.monotonic() - t0 < 30, "the fake panel didn't start"
 		time.sleep(0.1)
-	desk.processes((p.pid, "python.exe", subprocess.list2cmdline(argv)))
+	desk.panel_row = (p.pid, "python.exe", subprocess.list2cmdline(argv))
+	desk.processes(desk.panel_row)
 	return p, mark
 
 
+def starts(mark):
+	"""The fake panel's starts: its pids, the first the test's own."""
+	return [int(line.split()[1]) for line in mark.read_text().splitlines() if line.startswith("started ")]
+
+
 def end_panels(mark):
-	for line in mark.read_text().splitlines()[1:]:  # the ones rig_desktop.ps1 started
-		pid = int(line.split()[1])
+	for pid in starts(mark)[1:]:  # the ones rig_desktop.ps1 started
 		try:
 			os.kill(pid, 9 if not WINDOWS else 15)
 		except OSError:
@@ -357,13 +433,63 @@ def test_the_panel_is_closed_for_the_run_and_started_again(desk):
 		assert seen.read_text().strip() == "panel gone: True"
 		assert p.poll() is not None
 		t0 = time.monotonic()
-		while len(mark.read_text().splitlines()) < 2 and time.monotonic() - t0 < 30:
+		while len(starts(mark)) < 2 and time.monotonic() - t0 < 30:
 			time.sleep(0.2)
-		assert len(mark.read_text().splitlines()) == 2, "the panel wasn't started again"
+		assert len(starts(mark)) == 2, "the panel wasn't started again"
 		f = done_fields(desk.jobs / ("t.%s.done" % run_id(r)))
-		assert f["panel"].startswith("closed (%d); started again (" % p.pid), f
+		# no panel.json names it, so it can't be asked: ended outright
+		assert f["panel"].startswith("closed (%d, ended outright: no panel.json names it); started again (" % p.pid), f
 	finally:
 		end_panels(mark)
+
+
+@pytest.mark.alone
+def test_the_panel_is_closed_by_its_own_close_and_started_again(desk):
+	p, mark = fake_panel(desk, "closes")
+	seen = desk.jobs / "seen.txt"
+	desk.script.write_text("$gone = -not (Get-Process -Id %d -ErrorAction SilentlyContinue)\n"
+		"\"panel gone: $gone\" | Set-Content -LiteralPath '%s'\n" % (p.pid, seen))
+	try:
+		r = desk("-Here", "-ClosePanel")
+		assert r.returncode == 0, out(r)
+		assert seen.read_text().strip() == "panel gone: True"
+		t0 = time.monotonic()
+		while p.returncode is None and time.monotonic() - t0 < 10:
+			time.sleep(0.1)
+		assert p.returncode == 0, "the panel didn't close by itself: %r" % p.returncode  # ended outright: not 0
+		lines = mark.read_text().splitlines()
+		assert lines[1:3] == ["GET /status.json", "POST /close"], lines  # asked, with its key
+		f = done_fields(desk.jobs / ("t.%s.done" % run_id(r)))
+		assert f["panel"].startswith("closed (%d, closed by its page's Close); started again (" % p.pid), f
+		t0 = time.monotonic()
+		while len(starts(mark)) < 2 and time.monotonic() - t0 < 30:
+			time.sleep(0.2)
+		assert len(starts(mark)) == 2, "the panel wasn't started again"
+	finally:
+		end_panels(mark)
+
+
+@pytest.mark.alone
+@pytest.mark.parametrize("mode,said", [("recording", "it isn't idle (its state: recording)"),
+	("copies", "it has 2 copies to finish"), ("aiming", "it said: campy-aim is open (Aim cameras): close it first")])
+def test_a_panel_that_is_busy_says_no_and_nothing_runs(desk, mode, said):
+	p, mark = fake_panel(desk, mode)
+	seen = desk.jobs / "seen.txt"
+	desk.script.write_text("'ran' | Set-Content -LiteralPath '%s'\n" % seen)
+	try:
+		r = desk("-Here", "-ClosePanel")
+		assert r.returncode == 19, out(r)
+		f = done_fields(desk.jobs / ("t.%s.done" % run_id(r)))
+		assert f["exit"] == "19" and f["why"] == "the panel (process %d) won't close now: %s" % (p.pid, said), f
+		assert f["panel"] == "not closed (%d): %s, left running" % (p.pid, said), f
+		assert f["verdict"].startswith("none"), f  # rig.py never ran
+		assert not seen.exists(), "the script ran"
+		assert p.poll() is None, "the panel was closed"
+		assert len(starts(mark)) == 1, "a second panel was started"
+		if mode != "aiming":
+			assert "POST /close" not in mark.read_text()  # not even asked to close: it would close once its copies are done
+	finally:
+		p.kill()
 
 
 @pytest.mark.alone
@@ -400,7 +526,7 @@ def in_task(desk, path):
 
 
 @pytest.mark.alone
-@pytest.mark.parametrize("case", ["paused", "rig held", "another run"])
+@pytest.mark.parametrize("case", ["paused", "rig held", "a rig program", "another run"])
 def test_the_task_checks_again_before_it_touches_anything(desk, case):
 	p, mark = fake_panel(desk)
 	seen = desk.jobs / "seen.txt"
@@ -411,6 +537,8 @@ def test_the_task_checks_again_before_it_touches_anything(desk, case):
 		(desk.root / "PAUSE").write_bytes(pause)
 	elif case == "rig held":
 		lock(desk, "other t since 2026-12-15 22:00:00 rigpid=%d rigstart=0" % os.getpid())
+	elif case == "a rig program":
+		desk.processes(desk.panel_row, (4242, "SpinView.exe", "SpinView.exe"))
 	else:
 		hold = subprocess.Popen([PWSH, "-NoProfile", "-Command", "$m = New-Object Threading.Mutex($false, 'Global\\rig_desktop'); "
 			"[void]$m.WaitOne(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); Start-Sleep 120"],
@@ -418,7 +546,7 @@ def test_the_task_checks_again_before_it_touches_anything(desk, case):
 		assert hold.stdout.readline().strip() == "held"
 	try:
 		r = in_task(desk, request(desk, "20261215-230000-abcd"))
-		code = {"paused": 12, "rig held": 11, "another run": 17}[case]
+		code = {"paused": 12, "rig held": 11, "a rig program": 14, "another run": 17}[case]
 		assert r.returncode == code, out(r)
 		f = done_fields(desk.jobs / "t.20261215-230000-abcd.done")
 		assert f["exit"] == str(code) and f["run"] == "20261215-230000-abcd", f

@@ -6,7 +6,7 @@
 #
 # First it checks, and when any check fails it starts nothing (no task, no Python, nothing closed), says why, and
 # exits with the first failure's code:
-#   10  it is outside the hours a run may start (-Hours)
+#   10  it is outside the hours a run may start (-Hours), or its -TimeLimit would carry it past their end
 #   11  the rig is held (gpu.lock), or a run waits in rig.py's line (rig-queue)
 #   12  tests are paused (PAUSE in the lock's folder; this script never lifts one)
 #   13  someone has used the machine in the last -IdleMinutes minutes (quser), or that can't be told
@@ -15,6 +15,7 @@
 #   15  the script is missing or doesn't parse
 #   16  nobody is logged on at the desktop, or several users are and -User doesn't say which
 #   17  a desktop run is still running
+# (19 comes only from inside the task: the panel said no to closing.)
 # Otherwise (exit 0) it registers the task "rig desktop run" for the desktop's user, starts it, and prints the run's
 # id, new at every start. In -LogDir (the script's folder by default) the run leaves:
 #   <tag>.<run>.json  what was asked        <tag>.<run>.log  what this script did, with times
@@ -23,13 +24,17 @@
 #                     line, if this run wrote one>, panel=, started=, ended=
 #   (off Windows, with -Here, a panel started again writes to <tag>.<run>.panel-<pid>.out and .err)
 # The done file is named by the run's id, so a waiter can't take an older run's for this one's. Inside the task:
-#   - the PAUSE and lock checks again, then (-ClosePanel) the panel is closed: each python.exe whose command line
-#     matches -Panel;
+#   - the PAUSE, lock and rig program checks again (12, 11, 14); then, with -ClosePanel, each python.exe whose
+#     command line matches -Panel is closed as its page's Close does (campy's panel.json names it and its page): asked
+#     first, a panel that is recording, aiming cameras or has copies to finish says no, and the run ends there (19),
+#     with nothing closed or run; one that doesn't answer is ended outright;
 #   - the script runs under rig.py run --no-wait (RIG_OWNER, RIG_TAG, RIG_NOWAIT=1): if anyone took the rig in the
 #     meantime, or on an experiment machine rig.py's own rules say no, it exits 75 at once instead of waiting;
 #   - the machine is kept from sleeping while it runs; after -TimeLimit minutes rig.py and its job are ended (exit
 #     124), so that what follows still happens;
 #   - finally, always: the panel it closed is started again with its own command line, then the done file.
+# The task's window is hidden, so that it can't be closed by hand mid-run (which would leave the panel closed and no
+# done file); rig.py's banner shows the run on an experiment machine, and its Stop ends it as the time limit does.
 # The task stays registered, with no trigger, until the next start replaces it.
 #
 #   -Script       the .ps1 to run (its first line may be rig_guard.ps1's: inside the run it finds its job and goes on)
@@ -54,11 +59,11 @@
 # Exit codes besides those above: 0 started; 2 wrong arguments, or no python.exe to run rig.py with; 18 the task
 # couldn't be registered, or didn't start; 1 PowerShell refused the arguments (an unknown one, a missing value).
 # With -Here or -InTask: the run's exit code (rig.py run's: the script's, 75 refused by rig.py, 124 time limit), or
-# 11, 12, 17 when the checks inside said no.
+# 11, 12, 14, 17 when the checks inside said no, 19 when the panel did.
 #
 #   For the tests: RIG_QUSER a file holding quser's output (as for rig.py), RIG_PROCESSES a file of
 #   <pid><TAB><name><TAB><command line> lines in place of the processes running, RIG_DESKTOP_NOW the time now as
-#   yyyy-MM-dd HH:mm.
+#   yyyy-MM-dd HH:mm, RIG_PANEL_JSON campy's panel.json.
 
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -125,6 +130,26 @@ function Earlier([string]$spec, [int]$by) {
 		'{0:00}:{1:00}-{2:00}:{3:00}' -f [math]::Floor($a / 60), ($a % 60), [math]::Floor($e / 60), ($e % 60)
 	}
 	$out -join ','
+}
+function LeftInHours([string]$spec, [datetime]$now) {
+	# minutes from now to the end of the hours now is in (ranges that follow on from each other count as one);
+	# $null when they never end
+	if (IsAny $spec) { return $null }
+	$t = $now.Hour * 60 + $now.Minute
+	$left = 0
+	foreach ($i in 0..($spec.Split(',').Count)) {
+		$step = 0
+		foreach ($part in $spec.Split(',')) {
+			$a, $b = $part.Split('-') | ForEach-Object { Minutes $_ }
+			$in = if ($a -le $b) { $t -ge $a -and $t -lt $b } else { $t -ge $a -or $t -lt $b }
+			if ($in) { $step = [math]::Max($step, ($b - $t + 1440) % 1440) }
+		}
+		if ($step -le 0) { break }
+		$left += $step
+		$t = ($t + $step) % 1440
+		if ($left -ge 1440) { return $null }  # round the clock
+	}
+	$left
 }
 
 # --- the lock's folder, read without Python ---
@@ -343,6 +368,90 @@ function StartAgain($p, [string]$outBase) {
 	}
 	(Start-Process @a).Id
 }
+function PanelInfo {
+	# the open panel's own record, campy's ~\.campy\status\panel.json (pid, and its page's address with the key); $null
+	# without one
+	$path = if ($env:RIG_PANEL_JSON) { $env:RIG_PANEL_JSON } else {
+		Join-Path ([Environment]::GetFolderPath('UserProfile')) (Join-Path '.campy' (Join-Path 'status' 'panel.json')) }
+	$text = ReadText $path
+	if (-not $text) { return $null }
+	try { $j = $text | ConvertFrom-Json } catch { return $null }
+	if (-not $j.pid -or -not $j.url) { return $null }
+	$j
+}
+function Ask([string]$method, [string]$url) {
+	# one request to the panel's page: @(HTTP status, its JSON answer); status 0 when it didn't answer
+	$resp = $null
+	try {
+		$q = [Net.HttpWebRequest]::Create($url)
+		$q.Method = $method; $q.Timeout = 10000; $q.ReadWriteTimeout = 10000; $q.Proxy = $null  # 127.0.0.1: never a proxy
+		if ($method -eq 'POST') {
+			$b = [Text.Encoding]::UTF8.GetBytes('{}')
+			$q.ContentType = 'application/json'; $q.ContentLength = $b.Length
+			$s = $q.GetRequestStream(); $s.Write($b, 0, $b.Length); $s.Close()
+		}
+		$resp = $q.GetResponse()
+	} catch {
+		$e = $_.Exception
+		while ($e -and -not ($e -is [Net.WebException])) { $e = $e.InnerException }
+		if ($e) { $resp = $e.Response }  # an answer, such as 409
+		if (-not $resp) { return @(0, $null) }
+	}
+	try {
+		$code = [int]$resp.StatusCode
+		$reader = New-Object IO.StreamReader($resp.GetResponseStream())
+		$text = $reader.ReadToEnd(); $reader.Close(); $resp.Close()
+		$answer = $null
+		try { $answer = $text | ConvertFrom-Json } catch { }
+		return @($code, $answer)
+	} catch { return @(0, $null) }
+}
+function Ended([int]$id, [int]$seconds) {
+	$until = (Get-Date).AddSeconds($seconds)
+	while ((Get-Date) -lt $until) {
+		if (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { return $true }
+		Start-Sleep -Milliseconds 250
+	}
+	-not (Get-Process -Id $id -ErrorAction SilentlyContinue)
+}
+function ClosePanelOf($p) {
+	# Closes a panel as its page's Close does, which says no while it records, aims or has copies to finish; ends it
+	# outright only when it doesn't answer. @($true, how) once it has ended; @($false, why) when it said no, and
+	# runs on as it was.
+	$info = PanelInfo
+	$how = 'ended outright: no panel.json names it'
+	if ($info -and [int]$info.pid -eq $p.Id) {
+		$how = 'ended outright: its page didn''t answer'
+		$u = [Uri][string]$info.url
+		$site = '{0}://{1}' -f $u.Scheme, $u.Authority
+		$st = Ask 'GET' "$site/status.json$($u.Query)"
+		if ($st[0] -eq 200 -and $st[1]) {
+			$state = [string]$st[1].state
+			$left = 0
+			try { $left = [int]$st[1].copies.pending } catch { }
+			if ($state -ne 'ready') { return @($false, "it isn't idle (its state: $state)") }
+			if ($left -gt 0) { return @($false, "it has $left $(if ($left -eq 1) { 'copy' } else { 'copies' }) to finish") }
+			$cl = Ask 'POST' "$site/close$($u.Query)"
+			if ($cl[0] -eq 409) { return @($false, "it said: $(if ($cl[1]) { $cl[1].error } else { 'not now' })") }
+			if ($cl[0] -eq 200) {
+				$waiting = 0
+				try { $waiting = [int]$cl[1].waiting } catch { }
+				if ($waiting -gt 0) {
+					# copies started between the two questions: it closes itself once they are done
+					if (Ended $p.Id 900) { return @($true, 'closed by its page''s Close, once its copies were done') }
+					return @($false, "it closes itself once its $waiting copies are done, not within 15 min (it won't be started again)")
+				}
+				if (Ended $p.Id 30) { return @($true, 'closed by its page''s Close') }
+				Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+				[void](Ended $p.Id 15)
+				return @($true, 'asked to close, still open after 30 s: ended')
+			}
+		}
+	}
+	Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+	[void](Ended $p.Id 15)
+	@($true, $how)
+}
 function StopTree([int]$id) {
 	# rig.py and its job
 	if ($OnWindows) { cmd /c "taskkill /PID $id /T /F >nul 2>&1" | Out-Null; return }
@@ -377,6 +486,8 @@ function Invoke-Run([string]$requestPath) {
 	NoQuickEdit
 	$script:Root = $r.root
 	$script:PanelRe = $r.panel
+	$script:ClosePanel = [bool]$r.closePanel
+	$script:ProgramList = if ($r.programs) { @($r.programs) } else { $DefaultPrograms }
 	$started = Get-Date
 	$code = $null; $why = ''; $closed = @(); $panelText = 'left as it was'
 	$vars = @{ RIG_OWNER = $r.owner; RIG_TAG = $r.tag; RIG_NOWAIT = '1'; RIG_PYTHON = $r.python; RIG_ROOT = $r.root }
@@ -391,16 +502,29 @@ function Invoke-Run([string]$requestPath) {
 		if ($null -ne $p) { $code = 12; $why = "tests are paused ($p): a PAUSE is never lifted here"; Say "NOT RUN: $why"; return $code }
 		$held = LockHolder
 		if ($held) { $code = 11; $why = "the rig is held ($held)"; Say "NOT RUN: $why"; return $code }
+		$busy = RigPrograms (Processes)
+		if ($busy.Count) {
+			$code = 14; $why = 'a rig program runs: ' + (@($busy | ForEach-Object { "$($_.Name) (process $($_.Id))" }) -join ', ')
+			Say "NOT RUN: $why"; return $code
+		}
 		if ($r.closePanel) {
 			$all = Processes
-			$closed = @($all | Where-Object { IsPanel $_ })
-			if ($closed.Count) {
-				foreach ($c in $closed) {
+			$panels = @($all | Where-Object { IsPanel $_ })
+			if ($panels.Count) {
+				$notes = @()
+				foreach ($c in $panels) {
 					Say "closing the panel: process $($c.Id) ($($c.CommandLine))"
-					Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue
+					$ok, $how = ClosePanelOf $c
+					if (-not $ok) {
+						$code = 19; $why = "the panel (process $($c.Id)) won't close now: $how"
+						$panelText = (@($notes) + "not closed ($($c.Id)): $how, left running") -join '; '
+						Say "NOT RUN: $why"; return $code
+					}
+					Say "the panel: $how"
+					$closed += $c
+					$notes += "closed ($($c.Id), $how)"
+					$panelText = $notes -join '; '
 				}
-				foreach ($c in $closed) { try { Wait-Process -Id $c.Id -Timeout 15 -ErrorAction SilentlyContinue } catch { } }
-				$panelText = "closed ($(@($closed | ForEach-Object { $_.Id }) -join ', '))"
 			} else { $panelText = 'none running, so none closed or opened'; Say 'no panel running: none closed' }
 		}
 		$old = SetEnv $vars
@@ -516,6 +640,14 @@ $no = New-Object Collections.ArrayList
 function No([int]$code, [string]$text) { [void]$no.Add(@($code, $text)) }
 
 if (-not (InHours $Hours $now)) { No 10 "$(($now).ToString('h:mm tt', $Invariant)) is outside the hours a run may start ($hoursText)" }
+else {
+	# and it ends within them, at its time limit at the latest
+	$left = LeftInHours $Hours $now
+	if ($null -ne $left -and $TimeLimit -gt $left) {
+		$end = $now.Date.AddMinutes($now.Hour * 60 + $now.Minute + $left).ToString('h:mm tt', $Invariant)
+		No 10 "the run may take $TimeLimit min (-TimeLimit), past the end of the hours at $end ($hoursText), $left min from now: give -TimeLimit $left or less"
+	}
+}
 $held = LockHolder
 if ($held) { No 11 "the rig is held ($held)" }
 foreach ($w in (Waiting)) { No 11 "a run waits in rig.py's line ($w)" }
@@ -559,7 +691,7 @@ if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Force
 $LogDir = (Resolve-Path -LiteralPath $LogDir).ProviderPath
 $base = Join-Path $LogDir "$Tag.$run"
 $request = [ordered]@{ run = $run; tag = $Tag; owner = $Owner; script = $Script; logDir = $LogDir; root = $Root; python = $Python
-	timeLimit = $TimeLimit; closePanel = [bool]$ClosePanel; panel = $PanelRe; user = $desktop; hours = $hoursText
+	timeLimit = $TimeLimit; closePanel = [bool]$ClosePanel; panel = $PanelRe; programs = @($ProgramList); user = $desktop; hours = $hoursText
 	by = "$([Environment]::UserDomainName)\$([Environment]::UserName)"; asked = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $Invariant) }
 [IO.File]::WriteAllText("$base.json", ($request | ConvertTo-Json) + [Environment]::NewLine, $Utf8)
 $script:RunLog = "$base.log"
@@ -575,7 +707,7 @@ if ($Here) {
 try {
 	$ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 	$action = New-ScheduledTaskAction -Execute $ps -WorkingDirectory $LogDir `
-		-Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File "{0}" -InTask "{1}"' -f $PSCommandPath, "$base.json")
+		-Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -InTask "{1}"' -f $PSCommandPath, "$base.json")
 	$principal = New-ScheduledTaskPrincipal -UserId $desktop -LogonType Interactive -RunLevel Limited
 	$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
 		-ExecutionTimeLimit (New-TimeSpan -Minutes ([math]::Ceiling($TimeLimit) + 30))
