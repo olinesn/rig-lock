@@ -9,6 +9,13 @@ benchmarks, builds and inference run at the same time spoil each other's timings
 (MODE "deny") and tells the session how to run it under the lock, or how to say it may run outside it:
 `# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
 
+The marker does not excuse a LUC3D test: every LUC3D test on this Mac goes through the lock, however small (a test
+script handed to node, bun or deno under a LUC3D checkout's tests/ or scripts/bench/, a headed run through its
+scripts/browser-lock.mjs unless that takes the rig itself, or its validate_slp_sleap_compat.py). A LUC3D
+checkout is a folder whose git remote is talmolab/luc3d or olinesn/luc3d, or that has its layout (index.html, pose/,
+ui/, tests/e2e/), worktrees included; the hook finds it from the script's path, after the command's cd. LUC3D's
+server.py on its own is not a test.
+
 On this Mac it looks at what each command of the line runs: the program (after wrappers such as env, time, nohup,
 timeout, uv run), a script handed to an interpreter (bash x.sh, python x.py, node x.mjs), and python -m modules; the
 lock is `~/sleap-bench/rig.sh run ... -- <command>`.
@@ -237,11 +244,10 @@ def python_runs(prog, args):
 			return name_of(a) != "rig.py"
 	return not prog.startswith("$")  # no script: it reads one from its input (a bare $Py only prints its value)
 
-def heavy(cmd, depth=0, remote=False, win=None):
-	"""What makes one simple command (a token list) a heavy run on this Mac (remote: on a lab machine), or None.
-	win: on a Windows lab PC ("win"), where any python counts; "py": judge only that (the text names the lock)."""
+def program_at(cmd):
+	"""The index of a simple command's program, after leading VAR=value and wrappers with their options; None if
+	there is none, or it is a lookup (command -v x)."""
 	i = 0
-	# leading VAR=value, and wrappers with their options
 	while i < len(cmd):
 		t = cmd[i]
 		if ASSIGN.match(t):
@@ -263,7 +269,13 @@ def heavy(cmd, depth=0, remote=False, win=None):
 					"--extra", "--index", "--from") else 1
 		else:
 			break
-	if i >= len(cmd):
+	return i if i < len(cmd) else None
+
+def heavy(cmd, depth=0, remote=False, win=None):
+	"""What makes one simple command (a token list) a heavy run on this Mac (remote: on a lab machine), or None.
+	win: on a Windows lab PC ("win"), where any python counts; "py": judge only that (the text names the lock)."""
+	i = program_at(cmd)
+	if i is None:
 		return None
 	prog, args = cmd[i], cmd[i + 1:]
 	n = re.sub(r"\.exe$", "", name_of(prog))
@@ -358,6 +370,107 @@ def heavy(cmd, depth=0, remote=False, win=None):
 		if s:
 			return "the script %s" % name_of(prog)
 	return None
+
+# --- LUC3D tests: the marker does not excuse them ---------------------------------------------------------------
+# Every LUC3D (LUCID) test on this Mac goes through the rig lock, however small (~/.claude/CLAUDE.md: "All LUCID (LUC3D)
+# testing"), so `# rig: skip` does not let one run outside it. A LUC3D checkout is a folder whose git remote is
+# talmolab/luc3d or olinesn/luc3d, or that has its layout (index.html, pose/, ui/, tests/e2e/); its worktrees count.
+LUC3D_REMOTE = re.compile(r"(?im)^\s*url\s*=\s*\S*[:/](?:talmolab|olinesn)/luc3d(?:\.git)?/?\s*$")
+LUC3D_SCRIPTS = ["validate_slp_sleap_compat.py"]  # the SLEAP compatibility check (scripts/)
+
+def git_config_of(top):
+	"""The text of the git config for the checkout at top (a worktree's .git file leads to its main repository's)."""
+	g = os.path.join(top, ".git")
+	if os.path.isfile(g):
+		m = re.match(r"gitdir:\s*(.+)", read(g) or "")
+		if not m:
+			return ""
+		g = m.group(1).strip()
+		g = g if os.path.isabs(g) else os.path.join(top, g)
+		common = (read(os.path.join(g, "commondir")) or "").strip()
+		if common:
+			g = common if os.path.isabs(common) else os.path.join(g, common)
+	return read(os.path.join(g, "config")) or ""
+
+def luc3d_root(path):
+	"""The LUC3D checkout path is in (its top folder), or None."""
+	d = os.path.abspath(path)
+	while True:
+		if (os.path.isfile(os.path.join(d, "index.html")) and os.path.isdir(os.path.join(d, "pose"))
+				and os.path.isdir(os.path.join(d, "ui")) and os.path.isdir(os.path.join(d, "tests", "e2e"))):
+			return d
+		if os.path.exists(os.path.join(d, ".git")):
+			return d if LUC3D_REMOTE.search(git_config_of(d)) else None  # the top of some other repository
+		up = os.path.dirname(d)
+		if up == d:
+			return None
+		d = up
+
+def luc3d_test(cmd, ctx, depth=0):
+	"""What makes a simple command a LUC3D test run outside the rig lock, or None: a script handed to node, bun or
+	deno under a LUC3D checkout's tests/ or scripts/bench/ (browser benches), a headed run through its
+	scripts/browser-lock.mjs (unless that takes the rig itself), or its SLEAP compatibility check."""
+	i = program_at(cmd)
+	if i is None:
+		return None
+	prog, args = cmd[i], cmd[i + 1:]
+	n = name_of(prog)
+	if n.endswith("rig.sh") or n == "rig.py" or (n.startswith("python") and args[:1] and name_of(args[0]) == "rig.py"):
+		return None  # inside the lock
+	if n in SHELLS and depth < 3:
+		for j, a in enumerate(args[:-1]):
+			if re.match(r"^-[a-z]*c[a-z]*$", a):
+				return luc3d_line(tokens_of(args[j + 1]) or [], Ctx(cwd=ctx.cwd), depth + 1)
+		return None
+	if not (n in ("node", "bun", "deno") or n.startswith("python")):
+		return None
+	if any(a in ("-c", "--check", "-e", "--eval", "-p", "--print", "-m") for a in args):
+		return None  # a syntax check, inline code or a module: not a test script run
+	script = next((a for a in args if not a.startswith("-") and a != "run"), None)  # deno run x.mjs
+	if not script or (n.startswith("python") and not matches(script, LUC3D_SCRIPTS)):
+		return None
+	p = ctx.expand(script)
+	if not p:
+		return None
+	p = os.path.normpath(p if os.path.isabs(p) else os.path.join(ctx.cwd, p))
+	root = luc3d_root(os.path.dirname(p))
+	if not root:
+		return None
+	rel = os.path.relpath(p, root).replace(os.sep, "/")
+	if n.startswith("python") or (rel.startswith(("tests/", "scripts/bench/")) and rel.endswith((".mjs", ".js", ".cjs"))):
+		return "a LUC3D test (%s in %s)" % (rel, root)
+	if rel == "scripts/browser-lock.mjs" and "--" in args and not GUARD.search(code_of(read(p) or "")):
+		# a headed run: the browser lock goes inside the rig lock, unless this browser-lock.mjs takes the rig itself
+		after = args[args.index("--") + 1:]
+		return "a LUC3D test (a headed run, %s, through scripts/browser-lock.mjs in %s)" % (" ".join(after[:2]), root)
+	return None
+
+def luc3d_line(tokens, ctx, depth=0):
+	"""luc3d_test for each simple command of a line, following cd and variables as check does."""
+	for cmd in simple_commands(tokens):
+		if note_vars_or_cd(cmd, ctx):
+			continue
+		why = luc3d_test(cmd, ctx, depth)
+		if why:
+			return why
+	return None
+
+def note_vars_or_cd(cmd, ctx):
+	"""Record what a simple command that only sets variables or changes folder does to ctx; True if it is one."""
+	if all(ASSIGN.match(t) for t in cmd) or (cmd[0] == "export" and all(ASSIGN.match(t) for t in cmd[1:])):
+		for t in cmd:
+			if ASSIGN.match(t):
+				k, v = t.split("=", 1)
+				e = ctx.expand(v)
+				if e is not None:
+					ctx.vars[k] = e
+		return True
+	if cmd[0] in ("cd", "pushd") and len(cmd) > 1:
+		d = ctx.expand(cmd[1])
+		if d:
+			ctx.cwd = d if os.path.isabs(d) else os.path.join(ctx.cwd, d)
+		return True
+	return False
 
 # --- runs on the lab machines ------------------------------------------------------------------------------------
 
@@ -642,9 +755,10 @@ def check_remote(cmd, ctx, hosts, wins=frozenset()):
 
 def check(command, ctx=None, hosts=None, wins=None):
 	"""(None for this Mac or the lab machine's name, what makes it heavy) if a Bash command starts a heavy run
-	outside the rig lock, or None."""
-	if not command or SKIP.search(command):
+	outside the rig lock, or None. `# rig: skip` excuses any run but a LUC3D test."""
+	if not command:
 		return None
+	skip = SKIP.search(command)
 	stripped, docs = split_heredocs(command)
 	ctx = ctx or Ctx()
 	ctx.docs = docs
@@ -656,18 +770,12 @@ def check(command, ctx=None, hosts=None, wins=None):
 	if tokens is None:
 		tokens = tokens_of(stripped.split("\n", 1)[0]) or []
 	for cmd in simple_commands(tokens):
-		if all(ASSIGN.match(t) for t in cmd) or (cmd[0] == "export" and all(ASSIGN.match(t) for t in cmd[1:])):
-			for t in cmd:
-				if ASSIGN.match(t):
-					k, v = t.split("=", 1)
-					e = ctx.expand(v)
-					if e is not None:
-						ctx.vars[k] = e
+		if note_vars_or_cd(cmd, ctx):
 			continue
-		if cmd[0] == "cd" and len(cmd) > 1:
-			d = ctx.expand(cmd[1])
-			if d:
-				ctx.cwd = d if os.path.isabs(d) else os.path.join(ctx.cwd, d)
+		why = luc3d_test(cmd, ctx)  # with or without the marker
+		if why:
+			return None, why
+		if skip:
 			continue
 		why = heavy(cmd)
 		if why:
@@ -705,6 +813,16 @@ def main():
 			"with PowerShell instead where you can (Get-Process, Test-Path, Get-Content, Get-PnpDevice). `rig.py status` "
 			"through `$env:RIG_PYTHON` stays allowed. If it must run outside a job, add `# rig: skip <why>` to the "
 			"command. Rule: ~/.claude/CLAUDE.md, \"On the lab machines too\"." % (host, why))
+	elif host is None and why.startswith("a LUC3D test"):
+		text = ("This Mac's rig lock: this command runs %s outside it. Every LUC3D (LUCID) test on this Mac goes through "
+			"the rig lock, however small: the unit, mjs and e2e suites, single test files (`node tests/...`), headed runs, "
+			"browser benches and the SLEAP compatibility check. `# rig: skip` does not excuse one, so don't use it to get "
+			"past the lock. Check `~/sleap-bench/rig.sh status` (say who holds it), then run it under the lock, in the "
+			"background, with a time estimate and the expected wait: "
+			"`~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <command>` (a headed run: "
+			"`... -- node scripts/browser-lock.mjs --label=<tag> -- <command>`). Several runs for one change (fail before, "
+			"pass after, the suite) go in one script in one rig run. Rule: ~/.claude/CLAUDE.md, \"All LUCID (LUC3D) "
+			"testing\"." % why)
 	elif host is None:
 		text = ("This Mac's rig lock: this command starts a heavy run (%s) outside it, and runs on this Mac must not "
 			"compete (SpikeGLX, DAS, Bonsai/Wine, test suites, benchmarks, builds). Check `~/sleap-bench/rig.sh status`, "
@@ -877,6 +995,22 @@ def file_cases():
 	q = "ssh -o BatchMode=yes chronicrecord 'powershell -NoProfile -ExecutionPolicy Bypass -File D:\\x\\tm104\\tm104_start.ps1'"
 	probe = "$Py = 'C:\\npu-bench\\venv\\Scripts\\python.exe'\n& $Py -c \"import openvino as ov; print(ov.Core().available_devices)\"\n"
 	nq = "ssh chronicrecord 'powershell -NoProfile -ExecutionPolicy Bypass -File D:\\n\\%s'"
+	# LUC3D checkouts: one by its layout, a worktree of it, one by its remote (with a worktree), one forked;
+	# and a repository that is not LUC3D
+	layout = {"index.html": "", "pose/x.js": "", "ui/x.js": "", "tests/e2e/x.mjs": ""}
+	luc = {"luc/" + k: v for k, v in layout.items()}
+	luc.update({"luc/.claude/worktrees/wt/" + k: v for k, v in layout.items()})
+	luc.update({"lucnew/" + k: v for k, v in layout.items()})
+	luc.update({"luc/scripts/browser-lock.mjs": "// one headed browser at a time\n", "luc/scripts/bench/bench_driver.mjs": "",
+		"lucnew/scripts/browser-lock.mjs": "// takes ~/sleap-bench/rig.sh itself, then the browser\n"})
+	luc.update({
+		"lucgit/.git/config": "[remote \"origin\"]\n\turl = https://github.com/talmolab/luc3d.git\n",
+		"lucgit/.git/worktrees/lucwt/commondir": "../..\n",
+		"lucwt/.git": "gitdir: ../lucgit/.git/worktrees/lucwt\n",
+		"lucwt/tests/run-mjs-tests.mjs": "",
+		"forkclone/.git/config": "[remote \"fork\"]\n\turl = git@github.com:olinesn/luc3d.git\n",
+		"other/.git/config": "[remote \"origin\"]\n\turl = https://github.com/olinesn/rig-lock.git\n",
+		"other/index.html": "", "other/tests/test-x.mjs": ""})
 	return [
 		({"tm104/tm104_start.ps1": start, "tm104/tm104_run.ps1": run}, q, True),
 		({"tm104/tm104_start.ps1": start, "tm104/tm104_run.ps1": guard + run}, q, False),
@@ -895,6 +1029,38 @@ def file_cases():
 		({"n/npuprobe.ps1": "Get-PnpDevice -FriendlyName *NPU* | Format-List\nTest-Path C:\\npu\\venv\\Scripts\\python.exe\n"},
 			nq % "npuprobe.ps1", False),
 		({"n/npucheck.ps1": probe}, "scp npucheck.ps1 chronicrecord:D:/n/", False),  # a copy alone: unchanged
+		# a LUC3D test: the marker does not excuse it (4th item: the folder the command runs in)
+		(luc, "node tests/test-x.mjs  # rig: skip a 2 s test", True, "luc"),
+		(luc, "node tests/test-x.mjs", True, "luc"),
+		(luc, "timeout 60 node tests/e2e/run-unit-tests.mjs  # rig: skip quick", True, "luc"),
+		(luc, "~/sleap-bench/rig.sh run --log-dir rig-logs me t -- node tests/test-x.mjs  # rig: skip", False, "luc"),
+		(luc, "~/sleap-bench/rig.sh run --log-dir rig-logs me t -- node tests/test-x.mjs", False, "luc"),
+		(luc, "cd %(root)s/luc/.claude/worktrees/wt && node tests/test-x.mjs  # rig: skip one file", True, None),
+		(luc, "cd luc/tests && node test-assertions.js  # rig: skip one file", True, None),
+		(luc, "bash -c 'cd %(root)s/luc && node tests/run-mjs-tests.mjs'  # rig: skip", True, None),
+		(luc, "node %(root)s/luc/tests/e2e/_bench-playback.mjs  # rig: skip", True, None),
+		(luc, "uv run --with sleap-io python scripts/validate_slp_sleap_compat.py x.slp  # rig: skip", True, "luc"),
+		(luc, "python3 server.py 8080", False, "luc"),
+		(luc, "python3 server.py 8080  # rig: skip a server, no test", False, "luc"),
+		(luc, "node --check tests/test-x.mjs  # rig: skip a syntax check", False, "luc"),
+		(luc, "node scripts/offline-deps.mjs  # rig: skip", False, "luc"),
+		(luc, "node tests/test-x.mjs  # rig: skip not LUC3D", False, "other"),
+		(luc, "node tests/test-x.mjs", True, "other"),  # without the marker: heavy, as before
+		(luc, "node tests/run-mjs-tests.mjs  # rig: skip", True, "lucwt"),  # a worktree of a talmolab/luc3d clone
+		(luc, "node tests/test-x.mjs  # rig: skip", True, "forkclone"),  # a clone of olinesn/luc3d
+		# headed runs and browser benches (as LUC3D sessions start them)
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/native-resolution-zoom.mjs  # rig: skip", True, "luc"),
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/native-resolution-zoom.mjs", True, "luc"),
+		(luc, "node scripts/browser-lock.mjs --label=x -- node verify/pause-xb.mjs  # rig: skip", True, "luc"),
+		(luc, "~/sleap-bench/rig.sh run --log-dir l me t -- node scripts/browser-lock.mjs --label=x -- node tests/e2e/x.mjs",
+			False, "luc"),
+		(luc, "node scripts/browser-lock.mjs --status  # rig: skip", False, "luc"),  # no run: only asks
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/x.mjs  # rig: skip", False, "lucnew"),  # it takes the rig
+		(luc, "node scripts/bench/bench_driver.mjs  # rig: skip", True, "luc"),
+		(luc, "cd scripts/bench && node bench_driver.mjs --runs 3  # rig: skip", True, "luc"),
+		(luc, "(cd %(root)s/luc && node tests/test-x.mjs)  # rig: skip", True, None),
+		(luc, "node tests/test-x.mjs 2>&1 | tail -20  # rig: skip", True, "luc"),
+		(luc, "bash -lc 'node tests/e2e/run-unit-tests.mjs'  # rig: skip", True, "luc"),
 	]
 
 def self_test():
@@ -905,7 +1071,9 @@ def self_test():
 		if bool(r) != h:
 			bad.append((c, h, r))
 	n = len(CASES)
-	for files, c, h in file_cases():
+	for case in file_cases():
+		files, c, h = case[:3]
+		where = case[3] if len(case) > 3 else None
 		n += 1
 		with tempfile.TemporaryDirectory() as root:
 			for rel, text in files.items():
@@ -913,8 +1081,9 @@ def self_test():
 				os.makedirs(os.path.dirname(p), exist_ok=True)
 				with open(p, "w") as f:
 					f.write(text)
-			cmd = c % {"root": root} if "%(root)s" in c else c
-			ctx = Ctx(cwd=os.path.join(root, "w") if "bash -s" in c else root, search=[root])
+			cmd = c % {"root": root.replace("\\", "/")} if "%(root)s" in c else c  # a shell line: / even on Windows
+			ctx = Ctx(cwd=os.path.join(root, where) if where else os.path.join(root, "w") if "bash -s" in c else root,
+				search=[root])
 			r = check(cmd, ctx, set(RIG_HOSTS), set(WIN_HOSTS))
 			if bool(r) != h:
 				bad.append((cmd, h, r))
