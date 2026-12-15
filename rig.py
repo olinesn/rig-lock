@@ -38,6 +38,10 @@ terminal or the ssh closing) stops neither rig.py nor its job. A closed output
 every line. With an NVIDIA GPU (nvidia-smi), the log also follows the GPU's clock
 and why it is held down (its throttle reasons): the same GPU can run a test at
 210 MHz or at 2,500.
+On Linux it also logs the CPU's top clock (cpufreq), and a CPU held below it
+(boost or turbo off, a lowered scaling_max_freq) is noted on the last line,
+e.g. RIG_CLEAN (CPU boost off: top clock 3.00 of 5.19 GHz): every CPU-bound
+step runs slower then, though the verdict stays the same.
 
 On Linux (every process the user can see; other users' processes show only their CPU use):
   gpu      /dev/kfd                 GPU compute (ROCm: torch, sleap-nn)
@@ -795,6 +799,71 @@ class Clocks:
 				i, median, mhz[0], mhz[-1], len(rows), held or ("none" if any(m is not None for _, m in rows) else "?")))
 			notes.append("GPU %s SM median %d MHz" % (i, median))
 		return lines, "; ".join(notes)
+
+# The CPU's top clock (Linux's cpufreq). A CPU whose boost (AMD, cpufreq/boost) or turbo (Intel, intel_pstate/no_turbo)
+# is off, or whose top clock was lowered (scaling_max_freq below what the CPU can reach), runs every CPU-bound step
+# slower, and nothing else in a run shows it: on a GMKtec EVO-X2 (Ryzen AI Max+ 395) boost was turned off for a
+# build on 10 December 2026 and stayed off, every core stopped at 3.0 GHz of 5.19, and a 3D step that runs on the
+# CPU took 0.91 ms at p50 instead of 0.63 in runs that all ended RIG_CLEAN. A run logs the CPU's top clock as it
+# starts and puts a capped one on its last line; that changes no verdict. RIG_CPU_SYSFS: another folder (tests).
+CPU_SYSFS = os.environ.get("RIG_CPU_SYSFS", "/sys/devices/system/cpu")
+
+def cpu_clock(root=None):
+	"""What cpufreq says of the CPU's top clock: {"cap": kHz, "top": kHz, "off": ["boost off", ...]}, cap the
+	highest scaling_max_freq of any core and top the highest clock any core can reach (cpuinfo_max_freq, or with
+	boost off amd_pstate_max_freq, as cpuinfo_max_freq then drops to the cap too). None where cpufreq isn't there
+	(Windows, macOS, most virtual machines)."""
+	root = root or CPU_SYSFS
+	base = os.path.join(root, "cpufreq")
+	def read(*parts):
+		try:
+			with open(os.path.join(*parts)) as f:
+				return f.read().strip()
+		except (OSError, UnicodeDecodeError):
+			return None
+	def khz(*parts):
+		text = read(*parts)
+		return int(text) if text and text.isdigit() else 0
+	try:
+		policies = sorted(n for n in os.listdir(base) if re.match(r"policy\d+$", n))
+	except OSError:
+		return None
+	off = []
+	if read(base, "boost") == "0" or any(read(base, p, "boost") == "0" for p in policies):
+		off.append("boost off")
+	if read(root, "intel_pstate", "no_turbo") == "1":
+		off.append("turbo off")
+	cap = max([khz(base, p, "scaling_max_freq") for p in policies] or [0])
+	top = max([max(khz(base, p, "cpuinfo_max_freq"), khz(base, p, "amd_pstate_max_freq")) for p in policies] or [0])
+	if not (cap or top or off):
+		return None
+	return {"cap": cap, "top": top, "off": off}
+
+def cpu_capped(state):
+	"""True when the CPU can't reach its top clock: boost or turbo off, or a top clock lowered by more than 2%."""
+	return bool(state) and bool(state["off"] or (state["cap"] and state["top"] and state["cap"] < 0.98 * state["top"]))
+
+def cpu_text(state):
+	"""A line for the log and status: "CPU boost off: top clock 3.00 of 5.19 GHz", or "CPU top clock 5.19 GHz"."""
+	if not state:
+		return "CPU top clock: not known (no cpufreq)"
+	ghz = lambda khz: "%.2f" % (khz / 1e6)
+	if not cpu_capped(state):
+		return "CPU top clock %s GHz" % ghz(state["top"] or state["cap"]) if state["top"] or state["cap"] else "CPU top clock: not known"
+	what = "CPU " + " and ".join(state["off"]) if state["off"] else "CPU top clock lowered"
+	if state["cap"] and state["top"] and state["cap"] < state["top"]:
+		return "%s: top clock %s of %s GHz" % (what, ghz(state["cap"]), ghz(state["top"]))
+	return what + (": top clock %s GHz" % ghz(state["cap"]) if state["cap"] else "")
+
+def cpu_note(start, end):
+	"""The run's last line's note on the CPU (start: cpu_clock as the run started, end: as it ended): None when it
+	reached its top clock throughout, else what held it down, and when, if it changed during the run."""
+	a, b = cpu_capped(start), cpu_capped(end)
+	if not (a or b):
+		return None
+	if a and b:
+		return cpu_text(end)
+	return "%s (%s)" % (cpu_text(end if b else start), "by the run's end" if b else "at the run's start")
 
 # A machine's known background load (ROOT/background.json): programs that always run there and that nobody
 # can stop, above all an IT security agent, which on the Windows PCs reads 70-110 MB/s or uses 1-3 cores for a
@@ -2624,6 +2693,9 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 	containers()
 	before = dict(w.desktops)
 	log("desktop on the GPU: %s" % desktop_text(before))
+	cpu = cpu_clock()
+	if cpu:
+		log(cpu_text(cpu))
 	while alive():
 		users, load = w.sample()
 		looks += 1
@@ -2696,6 +2768,10 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 	if w.gpu is not None:
 		counts["shared"] = (shared["looks"], looks, w.gpu, [shared["who"][k] for k in sorted(shared["who"])], shared["peak"])
 	counts["clocks"] = clocks.summary()
+	end = cpu_clock()
+	if cpu and end and cpu_capped(end) != cpu_capped(cpu):
+		log(cpu_text(end) + " (at the run's end)")
+	counts["cpu"] = cpu_note(cpu, end)
 	counts["load"], counts["background"], counts["loadnotes"] = track.verdict()
 	return counts
 
@@ -2710,11 +2786,12 @@ def finish(counts, log, aborted=None, stopped=None):
 	too_much = counts.pop("background", False)
 	load_notes = counts.pop("loadnotes", [])
 	shared = counts.pop("shared", None)  # a run holding one GPU: (looks shared, looks, its GPU, who, their peak load)
+	cpu = counts.pop("cpu", None)  # cpu_note: a CPU that couldn't reach its top clock
 	for line in lines:
 		log(line)
 	n = sum(counts.values())
 	background = any(t.startswith("background") for t in load_notes)
-	notes = load_notes + ([] if desktops == "none" else ["desktop on the GPU: " + desktops]) + ([gpu] if gpu else [])
+	notes = load_notes + ([cpu] if cpu else []) + ([] if desktops == "none" else ["desktop on the GPU: " + desktops]) + ([gpu] if gpu else [])
 	if shared and shared[0]:
 		notes.insert(0, "shared the machine with %s in %d of %d looks (their load: up to %.1f cores, %.0f MB/s); "
 			"this run held GPU %d only, so its results stand but its timings are not a benchmark's" % (
@@ -3820,6 +3897,10 @@ def cmd_status(args):
 		{(p.pid, p.start): p for p in procs.values() if "desktop" in p.kinds})))
 	for row in gpu_clocks():
 		print(clock_text(row))
+	cpu = cpu_clock()
+	if cpu:
+		print(cpu_text(cpu) + ("   (a CPU held below its top clock slows every CPU-bound step; noted on a run's last line)"
+			if cpu_capped(cpu) else ""))
 	if load:
 		cpu, io, top, disks = load[:4]
 		print("load outside the job%s (1 s): cpu %.1f cores, disk %.0f MB/s%s   (run waits above %.1f cores or %.0f MB/s)" % (

@@ -2,6 +2,11 @@ import contextlib, os, subprocess, sys, sysconfig
 
 import pytest
 
+# rig.py notes a CPU held below its top clock (cpufreq, rig.cpu_clock) on a run's last line. The tests' runs
+# shouldn't depend on the machine running them (a rig with boost off, a CI runner with cpufreq): by default
+# they read a folder that isn't there, so no CPU note; tests/test_rig_cpu.py gives its own (RIG_CPU_SYSFS).
+os.environ.setdefault("RIG_CPU_SYSFS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-cpufreq-here"))
+
 
 def pytest_configure(config):
 	config.addinivalue_line("markers", "alone: uses the whole machine (rig.py looks at every process on it, and its CPU "
