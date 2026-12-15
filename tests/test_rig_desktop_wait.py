@@ -1,6 +1,7 @@
 """scripts/rig-desktop-wait.sh: wait over ssh for one rig_desktop.ps1 run's done file, and exit with its exit code.
 
-ssh is a stand-in on PATH that runs the remote command `type "<path>"` here, as cat."""
+ssh is a stand-in on PATH that runs the remote command `type "<path>"` here, as cat. The done files are as
+rig_desktop.ps1 writes them: a made-up one with its lines, and one a run of rig_desktop.ps1 -Here wrote (with pwsh)."""
 
 import os, shutil, stat, subprocess, sys, threading, time
 
@@ -34,7 +35,11 @@ def wait(tmp_path):
 
 
 def done(path, code):
-	path.write_text("run=20261215-231502-a3f9\r\ntag=t\r\nexit=%s\r\nverdict=RIG_CLEAN\r\n" % code)
+	"""A done file with rig_desktop.ps1's lines, in its order, with Windows line ends."""
+	path.write_text("\r\n".join(["run=20261215-231502-a3f9", "tag=t", "exit=%s" % code,
+		"why=rig.py run's exit (the script's)", "verdict=RIG_CLEAN", "panel=left as it was",
+		"started=2026-12-15 23:15:02", "ended=2026-12-15 23:16:40", "riglog=C:\\tests\\x\\t.rig.log",
+		"out=C:\\tests\\x\\t.20261215-231502-a3f9.out"]) + "\r\n")
 
 
 def test_it_exits_with_the_run_s_exit_code(wait, tmp_path):
@@ -69,3 +74,25 @@ def test_an_exit_code_outside_0_to_255(wait, tmp_path):
 	["labpc", "C:\\x\\t.done", "5", "more"]])
 def test_wrong_arguments(wait, args):
 	assert wait(*args).returncode == 2
+
+
+@pytest.mark.alone
+def test_it_reads_the_done_file_rig_desktop_ps1_writes(wait, tmp_path):
+	# A run of rig_desktop.ps1 -Here under rig.py, as tests/test_rig_desktop.py has it, whose script exits 3. The done
+	# file it leaves is the one the waiter is for: named <tag>.<run>.done, with exit= among run=, why=, verdict=,
+	# panel=, started= and ended=
+	import test_rig_desktop
+	if not test_rig_desktop.PWSH:
+		pytest.skip("needs PowerShell (pwsh) to run rig_desktop.ps1")
+	(tmp_path / "desk").mkdir()
+	desk = test_rig_desktop.Desk(tmp_path / "desk")
+	desk.script.write_text("exit 3\n")
+	r = desk("-Here", tag="waited")
+	assert r.returncode == 3, r.stdout + r.stderr
+	run = test_rig_desktop.run_id(r)
+	d = desk.jobs / ("waited.%s.done" % run)
+	fields = [line.split("=", 1)[0] for line in d.read_text().splitlines()]
+	assert fields[:8] == ["run", "tag", "exit", "why", "verdict", "panel", "started", "ended"], fields
+	w = wait("labpc", d, 1)
+	assert w.returncode == 3, w.stdout + w.stderr
+	assert "run=%s" % run in w.stdout and "\nverdict=RIG_" in w.stdout, w.stdout
