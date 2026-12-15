@@ -54,7 +54,7 @@ def test_self_test_passes_every_case():
 	assert r.returncode == 0, r.stdout + r.stderr
 	m = re.search(r"^(\d+) of (\d+) cases right$", r.stdout, re.M)
 	assert m and m.group(1) == m.group(2), r.stdout
-	assert int(m.group(2)) >= 157  # 139 when it came into this repository; 18 more for LUC3D tests and the marker
+	assert int(m.group(2)) >= 168  # 139 when it came into this repository; 29 more for LUC3D tests and the marker
 
 
 def make_luc3d(root):

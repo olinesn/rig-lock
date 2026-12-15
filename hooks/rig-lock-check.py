@@ -10,7 +10,8 @@ benchmarks, builds and inference run at the same time spoil each other's timings
 `# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
 
 The marker does not excuse a LUC3D test: every LUC3D test on this Mac goes through the lock, however small (a test
-script handed to node, bun or deno under a LUC3D checkout's tests/, or its validate_slp_sleap_compat.py). A LUC3D
+script handed to node, bun or deno under a LUC3D checkout's tests/ or scripts/bench/, a headed run through its
+scripts/browser-lock.mjs unless that takes the rig itself, or its validate_slp_sleap_compat.py). A LUC3D
 checkout is a folder whose git remote is talmolab/luc3d or olinesn/luc3d, or that has its layout (index.html, pose/,
 ui/, tests/e2e/), worktrees included; the hook finds it from the script's path, after the command's cd. LUC3D's
 server.py on its own is not a test.
@@ -406,8 +407,9 @@ def luc3d_root(path):
 		d = up
 
 def luc3d_test(cmd, ctx, depth=0):
-	"""What makes a simple command a LUC3D test run outside the rig lock (a test script handed to node, bun or deno
-	under a LUC3D checkout's tests/, or its SLEAP compatibility check), or None."""
+	"""What makes a simple command a LUC3D test run outside the rig lock, or None: a script handed to node, bun or
+	deno under a LUC3D checkout's tests/ or scripts/bench/ (browser benches), a headed run through its
+	scripts/browser-lock.mjs (unless that takes the rig itself), or its SLEAP compatibility check."""
 	i = program_at(cmd)
 	if i is None:
 		return None
@@ -435,8 +437,12 @@ def luc3d_test(cmd, ctx, depth=0):
 	if not root:
 		return None
 	rel = os.path.relpath(p, root).replace(os.sep, "/")
-	if n.startswith("python") or (rel.startswith("tests/") and rel.endswith((".mjs", ".js", ".cjs"))):
+	if n.startswith("python") or (rel.startswith(("tests/", "scripts/bench/")) and rel.endswith((".mjs", ".js", ".cjs"))):
 		return "a LUC3D test (%s in %s)" % (rel, root)
+	if rel == "scripts/browser-lock.mjs" and "--" in args and not GUARD.search(code_of(read(p) or "")):
+		# a headed run: the browser lock goes inside the rig lock, unless this browser-lock.mjs takes the rig itself
+		after = args[args.index("--") + 1:]
+		return "a LUC3D test (a headed run, %s, through scripts/browser-lock.mjs in %s)" % (" ".join(after[:2]), root)
 	return None
 
 def luc3d_line(tokens, ctx, depth=0):
@@ -994,6 +1000,9 @@ def file_cases():
 	layout = {"index.html": "", "pose/x.js": "", "ui/x.js": "", "tests/e2e/x.mjs": ""}
 	luc = {"luc/" + k: v for k, v in layout.items()}
 	luc.update({"luc/.claude/worktrees/wt/" + k: v for k, v in layout.items()})
+	luc.update({"lucnew/" + k: v for k, v in layout.items()})
+	luc.update({"luc/scripts/browser-lock.mjs": "// one headed browser at a time\n", "luc/scripts/bench/bench_driver.mjs": "",
+		"lucnew/scripts/browser-lock.mjs": "// takes ~/sleap-bench/rig.sh itself, then the browser\n"})
 	luc.update({
 		"lucgit/.git/config": "[remote \"origin\"]\n\turl = https://github.com/talmolab/luc3d.git\n",
 		"lucgit/.git/worktrees/lucwt/commondir": "../..\n",
@@ -1039,6 +1048,19 @@ def file_cases():
 		(luc, "node tests/test-x.mjs", True, "other"),  # without the marker: heavy, as before
 		(luc, "node tests/run-mjs-tests.mjs  # rig: skip", True, "lucwt"),  # a worktree of a talmolab/luc3d clone
 		(luc, "node tests/test-x.mjs  # rig: skip", True, "forkclone"),  # a clone of olinesn/luc3d
+		# headed runs and browser benches (as LUC3D sessions start them)
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/native-resolution-zoom.mjs  # rig: skip", True, "luc"),
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/native-resolution-zoom.mjs", True, "luc"),
+		(luc, "node scripts/browser-lock.mjs --label=x -- node verify/pause-xb.mjs  # rig: skip", True, "luc"),
+		(luc, "~/sleap-bench/rig.sh run --log-dir l me t -- node scripts/browser-lock.mjs --label=x -- node tests/e2e/x.mjs",
+			False, "luc"),
+		(luc, "node scripts/browser-lock.mjs --status  # rig: skip", False, "luc"),  # no run: only asks
+		(luc, "node scripts/browser-lock.mjs --label=x -- node tests/e2e/x.mjs  # rig: skip", False, "lucnew"),  # it takes the rig
+		(luc, "node scripts/bench/bench_driver.mjs  # rig: skip", True, "luc"),
+		(luc, "cd scripts/bench && node bench_driver.mjs --runs 3  # rig: skip", True, "luc"),
+		(luc, "(cd %(root)s/luc && node tests/test-x.mjs)  # rig: skip", True, None),
+		(luc, "node tests/test-x.mjs 2>&1 | tail -20  # rig: skip", True, "luc"),
+		(luc, "bash -lc 'node tests/e2e/run-unit-tests.mjs'  # rig: skip", True, "luc"),
 	]
 
 def self_test():
