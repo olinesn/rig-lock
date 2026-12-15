@@ -70,6 +70,8 @@ python3 rig.py break                            # remove a lock nobody holds any
 
 With an NVIDIA GPU the log also follows the GPU's clock and what holds it down (nvidia-smi's throttle reasons), and the last line gives the median clock. That matters on Windows: the RTX 2000 Ada sat at 780 MHz of its 2,500 during live tracking, and at 210 MHz while waiting for it, until `campy-live` held its clock up.
 
+On Linux the log also gives the CPU's top clock as the run starts (from cpufreq: `/sys/devices/system/cpu/cpufreq`), and `rig.py status` shows it. A CPU held below it, with boost (AMD) or turbo (Intel) off or a lowered `scaling_max_freq`, is noted on the last line, for example `RIG_CLEAN (CPU boost off: top clock 3.00 of 5.19 GHz)`, and so is a change during the run. The verdict stays the same, but every step that runs on the CPU is slower: compare CPU timings only between runs with the same note (or none). On a GMKtec EVO-X2, boost was turned off for a build on 10 December 2026 and left off: every core stopped at 3.0 GHz of 5.19, and `campy-live`'s 3D step took 0.91 ms at p50 instead of 0.63, in runs that all ended `RIG_CLEAN`. Turn it back on with `echo 1 | sudo tee /sys/devices/system/cpu/cpufreq/boost`; a restart does too.
+
 What it watches:
 
 | | Linux | Windows | macOS |
