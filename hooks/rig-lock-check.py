@@ -1059,7 +1059,7 @@ def self_test():
 				os.makedirs(os.path.dirname(p), exist_ok=True)
 				with open(p, "w") as f:
 					f.write(text)
-			cmd = c % {"root": root} if "%(root)s" in c else c
+			cmd = c % {"root": root.replace("\\", "/")} if "%(root)s" in c else c  # a shell line: / even on Windows
 			ctx = Ctx(cwd=os.path.join(root, where) if where else os.path.join(root, "w") if "bash -s" in c else root,
 				search=[root])
 			r = check(cmd, ctx, set(RIG_HOSTS), set(WIN_HOSTS))
