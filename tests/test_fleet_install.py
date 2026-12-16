@@ -206,6 +206,46 @@ def test_install_sh_refuses_a_folder_without_the_waiter(tmp_path):
 	assert not (tmp_path / "calls.txt").exists() and not os.listdir(str(tmp_path / "root"))
 
 
+# check.sh compares the lock's folder's waiter with this folder's: rig.py install --check can't see it (it is outside
+# the lock's version), and a direct rig.py install since install.sh leaves an older one, or none
+
+@needs_bash
+@pytest.mark.parametrize("state", ["missing", "older", "not executable"])
+def test_check_sh_fails_when_the_lock_s_folder_s_waiter_is_not_this_folder_s(tmp_path, state):
+	d = folder(tmp_path)
+	e = stand_ins(tmp_path, 0)  # rig.py install --check: the lock itself is this folder's
+	installed = tmp_path / "root" / "rig-desktop-wait.sh"
+	if state != "missing":
+		installed.write_bytes(b"# an older waiter\n" if state == "older" else open(WAITER, "rb").read())
+		installed.chmod(0o755 if state == "older" else 0o644)
+	r = sh(d / "check.sh", COMMIT, env=e)
+	assert r.returncode == 3, r.stdout + r.stderr
+	assert "FAILED: %s isn't this folder's" % installed in r.stdout
+	assert "run --no-wait" not in (tmp_path / "calls.txt").read_text()  # no job started
+
+
+@needs_bash
+def test_check_sh_goes_on_with_this_folder_s_waiter(tmp_path):
+	d = folder(tmp_path)
+	e = stand_ins(tmp_path, 0)
+	installed = tmp_path / "root" / "rig-desktop-wait.sh"
+	shutil.copy(WAITER, str(installed))
+	installed.chmod(0o755)
+	r = sh(d / "check.sh", COMMIT, env=e)
+	assert r.returncode == 0 and "check exit 0" in r.stdout, r.stdout + r.stderr
+	assert "run --no-wait" in (tmp_path / "calls.txt").read_text()
+
+
+@needs_bash
+def test_check_sh_refuses_a_folder_without_the_waiter(tmp_path):
+	d = folder(tmp_path)
+	(d / "rig-desktop-wait.sh").unlink()
+	r = sh(d / "check.sh", COMMIT, env=stand_ins(tmp_path, 0))
+	assert r.returncode == 2, r.stdout + r.stderr
+	assert "no rig-desktop-wait.sh" in r.stderr
+	assert not (tmp_path / "calls.txt").exists()  # refused before any Python ran
+
+
 # A whole install and check, into a temporary lock folder
 
 def other_rig_py():

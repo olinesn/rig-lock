@@ -6,10 +6,10 @@ How a new commit of the lock goes onto every machine that runs it, from files co
 |---|---|---|
 | `install.sh <commit> <owner>` | Linux, macOS | refuses while the rig is held or another `rig.py run`, `hold` or `install` runs or waits (exit 75, checked without starting Python), then `rig.py install --commit <commit> --owner <owner>` from its own folder; once that has installed the lock, or found it installed, puts `rig-desktop-wait.sh` (the waiter for `rig_desktop.ps1`'s runs) beside it in the lock's folder, `~/sleap-bench/rig-desktop-wait.sh`. The waiter isn't one of the lock's eight files, so the lock's version doesn't change with it |
 | `install.ps1 <commit> <owner>` | Windows | the same; the rig is held while `gpu.lock` exists |
-| `check.sh <commit> [--hours ...]` | Linux, macOS | inside the machine's test hours and with the rig free: `rig.py install --check` (the installed lock is this folder's), then a 4 s job with `rig.py run --no-wait`, and its log's verdict |
+| `check.sh <commit> [--hours ...]` | Linux, macOS | inside the machine's test hours and with the rig free: `rig.py install --check` (the installed lock is this folder's), the same for `rig-desktop-wait.sh` (byte for byte, and executable; exit 3 if not), then a 4 s job with `rig.py run --no-wait`, and its log's verdict |
 | `check.ps1 <commit> [-Hours ...]` | Windows | the same |
 
-Each refuses wrong arguments with exit 2, and a folder not named `rig-lock-<commit>`; `install.sh` also refuses a folder without `rig-desktop-wait.sh`. The checks exit 75 and print `PENDING: <why>` when they run nothing: outside the test hours, or the rig busy. `RIG_ROOT` and `RIG_PYTHON` are as for `rig.py` (on Linux and macOS `RIG_PYTHON` defaults to `/usr/bin/python3`; on Windows it must be set, in the process or as a user environment variable). `tests/test_fleet_install.py` tests them.
+Each refuses wrong arguments with exit 2, and a folder not named `rig-lock-<commit>`; `install.sh` and `check.sh` also refuse a folder without `rig-desktop-wait.sh`. The checks exit 75 and print `PENDING: <why>` when they run nothing: outside the test hours, or the rig busy. `RIG_ROOT` and `RIG_PYTHON` are as for `rig.py` (on Linux and macOS `RIG_PYTHON` defaults to `/usr/bin/python3`; on Windows it must be set, in the process or as a user environment variable). `tests/test_fleet_install.py` tests them.
 
 ## The machines
 
