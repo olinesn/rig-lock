@@ -486,6 +486,25 @@ def test_a_reader_that_keeps_a_lock_file_open_doesnt_stop_its_line_being_written
 	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
 
 
+def test_rig_py_reads_again_a_lock_file_that_windows_refuses_for_a_moment(root, monkeypatch):
+	# On Windows a file that another process is replacing or deleting refuses to open for that moment
+	# (PermissionError, as CI's Windows job saw on rig-lock#20): rig.py must read it again, not take it for empty
+	path = root / "gpu.lock"
+	path.write_text("alice render since 2026-12-16 06:00:00 rigpid=1 rigstart=1\n")
+	refused = []
+	def refuse_twice(*args, **kwargs):
+		if len(refused) < 2:
+			refused.append(args[0])
+			raise PermissionError(13, "Permission denied")
+		return open(*args, **kwargs)
+	with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+		m.setattr(rig, "WINDOWS", True)
+		m.setattr(rig, "open", refuse_twice, raising=False)
+		m.setattr(rig.time, "sleep", lambda seconds: None)
+		assert rig.read_text(str(path)) == "alice render since 2026-12-16 06:00:00 rigpid=1 rigstart=1"
+	assert len(refused) == 2
+
+
 def fake(pid, kinds=(), name="python.exe", ppid=1, start=None, job=None, gpus=()):
 	p = rig.Proc()
 	p.pid, p.ppid, p.sid, p.start, p.cpu, p.io = pid, ppid, None, start if start is not None else pid, 0.0, 0

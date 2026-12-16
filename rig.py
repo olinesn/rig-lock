@@ -2233,15 +2233,22 @@ SHARED = "per-gpu"  # the first word of gpu.lock's line while runs hold single G
 QUEUE = "rig-queue"  # one ticket per waiting rig.py (or rig_hold.ps1): '<time ns since 1970, 20 digits>-<pid>'
 
 def read_text(path):
-	"""A lock file's line; None if there is no file, '' if it can't be read this moment (being replaced or deleted,
-	on Windows) or is empty (rig_hold.ps1 writes its line once it has created the file; rig.py's are whole at once)."""
-	try:
-		with open(path, encoding="utf-8", errors="replace") as f:
-			return f.read().strip()
-	except FileNotFoundError:
-		return None
-	except OSError:
-		return ""
+	"""A lock file's line; None if there is no file, '' if it is empty (rig_hold.ps1 writes its line once it has
+	created the file; rig.py's are whole at once) or can't be read. On Windows a file that another process is
+	replacing or deleting refuses to open for that moment (PermissionError): it is read again 10 ms later, for up
+	to 0.2 s, as rig_hold.ps1, rig_desktop.ps1 and rig_guard.ps1 read it again."""
+	for i in range(20):
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				return f.read().strip()
+		except FileNotFoundError:
+			return None
+		except PermissionError:
+			if not WINDOWS or i == 19:
+				return ""
+			time.sleep(0.01)
+		except OSError:
+			return ""
 
 def file_age(path):
 	try:
