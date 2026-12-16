@@ -223,9 +223,9 @@ copy() {
 	want=$(sort "$build/${OSK[i]}.sums")
 	for n in $(seq 1 "$tries"); do
 		if [ "${KIND[i]}" = local ]; then
-			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar -cf - "$folder") | (cd "$HOME" && tar -xf -)
+			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$folder") | (cd "$HOME" && tar -xf -)
 		else
-			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar -cf - "$folder") \
+			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$folder") \
 				| "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" tar -xf -
 		fi
 		if [ "${OSK[i]}" = linux ]; then out=$(remote "$i" "$lx_verify" 2>&1); else out=$(remote "$i" "$ps_verify" 2>&1); fi
@@ -248,7 +248,7 @@ for i in "${!H[@]}"; do STEP[i]=copy OLD[i]="?" NEW[i]= VERDICT[i]= FOLDER[i]="n
 
 # advance <i>: carry machine i on until it is done (0), or its rig is held or busy (75)
 advance() {
-	local i=$1 out rc
+	local i=$1 out rc line cpu
 	while :; do
 		case ${STEP[i]} in
 			copy)
@@ -297,8 +297,12 @@ advance() {
 					BUSY[i]=$(printf '%s\n' "$out" | grep -m1 '^PENDING: ' || echo "the rig was busy")
 					return 75
 				elif [ "$rc" = 0 ]; then
-					# The run log's last line, as check.sh prints it: the verdict and any note (a CPU boost off)
-					VERDICT[i]=$(printf '%s\n' "$out" | grep -E '^([0-9:]+ )?RIG_[A-Z_]+' | tail -n 1 | sed -E 's/^[0-9:]+ //')
+					# The run log's last line, as check.sh prints it (shown in full above): its verdict, and a CPU held
+					# below its top clock if the line says so, since that run's timings don't compare with others
+					line=$(printf '%s\n' "$out" | grep -E '^([0-9:]+ )?RIG_[A-Z_]+' | tail -n 1)
+					VERDICT[i]=$(printf '%s\n' "$line" | grep -oE 'RIG_[A-Z_]+' | head -n 1)
+					cpu=$(printf '%s\n' "$line" | grep -oE 'CPU (boost off|turbo off|top clock lowered)[^;(),]*' | head -n 1 | sed 's/ *$//')
+					[ -n "$cpu" ] && VERDICT[i]="${VERDICT[i]} ($cpu)"
 					VERDICT[i]=${VERDICT[i]:-"check exit 0, no verdict in its log"} STEP[i]=clean
 				else
 					VERDICT[i]=$(printf '%s\n' "$out" | grep -m1 -E '^(FAILED|ERROR): ' || echo "check exit ${rc:-?, no answer}")

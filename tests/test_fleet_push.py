@@ -62,7 +62,10 @@ if command == "tar -xf -":
 	if n < cfg.get("drop", 0):  # the connection drops mid-copy
 		sys.stdin.buffer.read(1000)
 		sys.exit(255)
-	r = subprocess.run(["tar", "-xf", "-"], cwd=home, env=env)
+	data = sys.stdin.buffer.read()
+	if b"LIBARCHIVE.xattr" in data:  # macOS's extended attributes, which GNU tar warns of, one line a file
+		log("xattrs in the tar stream")
+	r = subprocess.run(["tar", "-xf", "-"], input=data, cwd=home, env=env)
 	if n < cfg.get("corrupt", 0):  # a copy that ends early, but says nothing
 		for f in glob.glob(os.path.join(home, "rig-lock-*", "rig.py")):
 			open(f, "r+b").truncate(100)
@@ -251,6 +254,8 @@ def test_linux_machine_installed_checked_and_cleaned(lab):
 	# install.sh ran with the owner (quoted through two shells), and put the waiter beside the lock
 	assert "install --commit %s --owner the owner's test" % lab.lock_commit in (d / "python.log").read_text()
 	assert (d / "root" / "rig-desktop-wait.sh").exists()
+	# No extended attributes in the copy (on 16 December, macOS's com.apple.provenance made GNU tar warn for each file)
+	assert "xattrs in the tar stream" not in calls(d)
 	# The host's name stays out of the table: it shows make and model only
 	assert "evo" not in r.stdout.split("rig-lock %s\n" % lab.lock_commit)[1]
 	never_allowed(lab)
@@ -345,13 +350,21 @@ def test_outside_the_test_hours_is_pending_without_waiting(lab):
 	never_allowed(lab)
 
 
-def test_a_contaminated_check_is_still_a_check(lab):
-	# The run log's last line, with its note, as the verdict: the lock ran its job, so the folder goes
-	verdict = "RIG_CONTAMINATED (load outside the job: 3.1 cores); CPU boost off"
-	lab.host("evo", env={"PUSH_TEST_VERDICT": "17:05:24 " + verdict})
+@pytest.mark.parametrize("line,cell", [
+	# A contaminated check is still a check: the lock ran its job, so the folder goes
+	("17:05:24 RIG_CONTAMINATED (12 sightings: load 12; peak 3.5 cores)", "RIG_CONTAMINATED"),
+	# rig.py's notes stay in the output above, except a CPU below its top clock: those timings don't compare
+	("17:33:49 RIG_CLEAN (desktop on the GPU: Xwayland (me), gnome-shell (me))", "RIG_CLEAN"),
+	("17:33:49 RIG_CLEAN (desktop on the GPU: Xwayland (me); CPU boost off: top clock 3.00 of 5.19 GHz)",
+		"RIG_CLEAN (CPU boost off: top clock 3.00 of 5.19 GHz)"),
+	("17:33:49 RIG_CONTAMINATED (load 3; CPU top clock lowered: top clock 4.00 of 5.19 GHz (by the run's end))",
+		"RIG_CONTAMINATED (CPU top clock lowered: top clock 4.00 of 5.19 GHz)")])
+def test_the_verdict_cell(lab, line, cell):
+	lab.host("evo", env={"PUSH_TEST_VERDICT": line})
 	r = lab.push(lab.lock_commit, "evo")
 	assert r.returncode == 0, r.stdout + r.stderr
-	assert table(r.stdout)["GMKtec EVO-X2"][1:] == (verdict, "removed")
+	assert table(r.stdout)["GMKtec EVO-X2"][1:] == (cell, "removed")
+	assert line in r.stdout  # in full, under the machine's name
 
 
 def test_a_check_that_fails_keeps_the_folder(lab):
