@@ -203,8 +203,16 @@ def test_waiting_ignores_background_but_not_strict(tmp_path):
 # Whole runs (Linux)
 
 # A desktop Mac's own programs (a browser, the window server, Spotlight) take a core or two between them: there
-# the limit is 3 cores and the background program spins 4; elsewhere the limit is half a core and it spins one
-SPINS, LIMIT = (4, "3") if sys.platform == "darwin" else (1, "0.5")
+# the limit is 3 cores and the background program spins 4; elsewhere the limit is half a core and it spins one.
+# A Mac with fewer than 5 cores (GitHub's macOS arm64 runner has 3) can't show 4 spinners as more than 3 cores
+# of load, so the run never sees them: there it spins one per core against half its cores
+_CORES = os.cpu_count() or 1
+if sys.platform != "darwin":
+	SPINS, LIMIT = 1, "0.5"
+elif _CORES >= 5:
+	SPINS, LIMIT = 4, "3"
+else:
+	SPINS, LIMIT = _CORES, str(_CORES / 2)
 
 
 @pytest.fixture
