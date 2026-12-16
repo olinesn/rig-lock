@@ -498,3 +498,15 @@ def test_local_machine_installed_checked_and_cleaned(lab):
 	assert (me / "root" / "rig-desktop-wait.sh").exists()
 	assert not (me / "home" / ("rig-lock-" + lab.lock_commit)).exists()
 	assert not list((lab.path / "hosts").iterdir())  # no ssh
+
+
+@needs_pwsh
+def test_windows_outside_the_hours_with_a_panel_open_says_so(lab):
+	# Found on the Dell Pro Tower Plus on 16 December: a panel open now will likely still be open when its hours start
+	lab.host("pc1", kind="windows", hours="18:00-09:00", model="Experiment PC 1", processes=[PANEL],
+		env={"RIG_CHECK_NOW": "17:40"})
+	r = lab.push(lab.lock_commit, "pc1")
+	assert r.returncode == 75, r.stdout + r.stderr
+	assert table(r.stdout)["Experiment PC 1"][1:] == (
+		"PENDING: outside its test hours (18:00-09:00); campy panel open now (pid 4000)", "kept")
+	never_allowed(lab)

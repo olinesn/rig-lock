@@ -286,6 +286,10 @@ advance() {
 				rc=$(exit_of "$out")
 				if [ "$rc" = 75 ] && printf '%s\n' "$out" | grep -q '^PENDING: .* is outside'; then
 					VERDICT[i]="PENDING: outside its test hours (${HOURS[i]})" RESULT[i]=pending STEP[i]=done
+					# A panel open now will likely still be open then (README.md step 3): say so, for the later check
+					if printf '%s\n' "$out" | grep -q '^push\.sh panel: '; then
+						VERDICT[i]="${VERDICT[i]}; campy panel open now (pid $(field "$out" panel))"
+					fi
 					return 0
 				elif [ "$rc" = 75 ] && printf '%s\n' "$out" | grep -q '^PENDING: the rig was busy' \
 						&& printf '%s\n' "$out" | grep -q '^push\.sh panel: '; then
