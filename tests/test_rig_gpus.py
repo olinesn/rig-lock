@@ -7,7 +7,7 @@ A fake nvidia-smi on the PATH lists two GPUs, and the processes a test puts on t
 lock in-process run anywhere; whole runs where rig.py sees processes (Linux, macOS, Windows).
 """
 
-import os, re, shutil, signal, subprocess, sys, time
+import json, os, re, shutil, signal, subprocess, sys, time
 
 import pytest
 
@@ -373,6 +373,98 @@ def test_a_waiting_rig_py_stands_in_line_and_leaves_it_once_it_has_the_lock(root
 	assert time.monotonic() - t0 < 30 and not os.listdir(root / "rig-queue")
 	assert "rig busy: 'hand-written 06:00' (gpu.lock written by hand" in capsys.readouterr().out
 	lock.release()
+
+
+# A reader of the lock files that doesn't take the guard, as rig.py status, rig_guard.ps1 (its job= in gpu.lock),
+# rig_hold.ps1 and rig_desktop.ps1 read them: reads them over and over until <stop> exists, then prints how many
+# reads found a file, and those that found it empty, without its last line end (half written) or unreadable
+READER = r'''
+import json, os, sys
+paths, ready, stop = sys.argv[1:-2], sys.argv[-2], sys.argv[-1]
+seen = {"reads": 0, "empty": 0, "partial": [], "unreadable": []}
+open(ready, "w").close()
+while not os.path.exists(stop):
+	for path in paths:
+		try:
+			with open(path, "rb") as f:
+				data = f.read()
+		except FileNotFoundError:
+			continue
+		except OSError as e:
+			seen["unreadable"] = seen["unreadable"][:4] + [repr(e)]
+			continue
+		seen["reads"] += 1
+		if not data:
+			seen["empty"] += 1
+		elif not data.endswith(b"\n"):
+			seen["partial"] = seen["partial"][:4] + [data.decode("utf-8", "replace")]
+print(json.dumps(seen))
+'''
+
+
+@runs
+def test_a_reader_without_the_guard_never_finds_a_lock_file_empty_or_half_written(root):
+	# A run on one GPU writes gpu<N>.lock and gpu.lock's per-gpu line when it takes the lock, rewrites both when its
+	# job starts (the line names the job), and a run for the whole machine writes gpu.lock. Each reader outside the
+	# guard must find the whole line or no file: an empty gpu.lock reads as written by hand, and a guarded script
+	# finds no job= in it (CI on rig-lock#18, 16 December 2026: gpu.lock read as '' just after a job started)
+	paths = [root / "gpu.lock", root / "gpu0.lock"]
+	ready, stop = root / "reader-ready", root / "reader-stop"
+	reader = subprocess.Popen([sys.executable, "-c", READER] + [str(p) for p in paths] + [str(ready), str(stop)],
+		stdout=subprocess.PIPE, text=True)
+	until(ready.exists, what="the reader")
+	try:
+		for k in range(100):
+			a = rig.FileLock(0)
+			a.acquire("alice", "render", no_wait=True)  # gpu0.lock, then gpu.lock's per-gpu line
+			for j in range(5):
+				a.record("render-%d-%d" % (k, j), None)  # both lines name the job
+			a.release()
+			w = rig.FileLock()
+			w.acquire("carol", "bench", no_wait=True)  # gpu.lock with the whole machine's line
+			w.record("bench-%d" % k, None)
+			w.release()
+	finally:
+		stop.write_text("")
+	seen = json.loads(reader.communicate(timeout=60)[0])
+	assert seen["reads"] > 100 and seen["empty"] == 0 and not seen["partial"] and not seen["unreadable"], seen
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+@runs
+def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over(root, monkeypatch):
+	# rig_hold.ps1 (and a line written by hand) create gpu.lock without the guard: if one appears between rig.py's
+	# look and its write, rig.py's write must fail, not replace it
+	def appears(name, line):
+		def ahead(self):
+			(root / name).write_text(line + "\n")
+			return []
+		return ahead
+	for gpu, name in ((None, "gpu.lock"), (0, "gpu0.lock")):
+		monkeypatch.setattr(rig.FileLock, "ahead", appears(name, "dave screen since 06:00"))
+		with pytest.raises(SystemExit) as e:
+			rig.FileLock(gpu).acquire("carol", "bench", no_wait=True)
+		assert e.value.code == 75 and (root / name).read_text() == "dave screen since 06:00\n"
+		os.remove(root / name)
+	monkeypatch.undo()
+	# The per-gpu line: sync creates gpu.lock only if it is still absent
+	a = rig.FileLock(0)
+	a.acquire("alice", "render", no_wait=True)
+	try:
+		os.remove(a.path)
+		looked = rig.FileLock.text
+		def text(self):
+			found = looked(self)
+			(root / "gpu.lock").write_text("dave screen since 06:00\n")
+			return found
+		monkeypatch.setattr(rig.FileLock, "text", text)
+		with rig.guarded(a.path):
+			a.sync()
+		assert (root / "gpu.lock").read_text() == "dave screen since 06:00\n"
+	finally:
+		monkeypatch.undo()
+		a.release()
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
 
 
 def fake(pid, kinds=(), name="python.exe", ppid=1, start=None, job=None, gpus=()):
