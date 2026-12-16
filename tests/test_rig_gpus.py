@@ -377,31 +377,48 @@ def test_a_waiting_rig_py_stands_in_line_and_leaves_it_once_it_has_the_lock(root
 
 # A reader of the lock files that doesn't take the guard, as rig.py status, rig_guard.ps1 (its job= in gpu.lock),
 # rig_hold.ps1 and rig_desktop.ps1 read them: reads them over and over until <stop> exists, then prints how many
-# reads found a file, and those that found it empty, without its last line end (half written) or unreadable
-# (on Windows with a pause between rounds: there a reader's open handle stops rig.py's replace, which retry tries
-# again 50 ms later, so a reader that never let go would slow every write, and past 2 s it is written in place)
+# reads found a file, and those that found it empty, without its last line end (half written) or unreadable, and
+# how often rig.py's own reader (read_text) found it empty. On Windows a file being replaced or deleted refuses to
+# open for that moment: a refused read is tried again 10 ms later, as those readers do (refused counts them). And
+# there it pauses between rounds: a reader's open handle stops rig.py's replace, which retry tries again 50 ms
+# later, so a reader that never let go would slow every write, and past 2 s it is written in place
 READER = r'''
 import json, os, sys, time
-paths, ready, stop = sys.argv[1:-2], sys.argv[-2], sys.argv[-1]
-seen = {"reads": 0, "empty": 0, "partial": [], "unreadable": []}
+lock_dir, ready, stop, paths = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+sys.path.insert(0, lock_dir)
+import rig
+seen = {"reads": 0, "empty": 0, "partial": [], "unreadable": [], "refused": 0, "read_text_empty": 0}
+def read(path):
+	for i in range(20):
+		try:
+			with open(path, "rb") as f:
+				return f.read()
+		except FileNotFoundError:
+			return None
+		except PermissionError:
+			seen["refused"] += 1
+			if i == 19:
+				raise
+			time.sleep(0.01)
 open(ready, "w").close()
 while not os.path.exists(stop):
 	if sys.platform == "win32":
 		time.sleep(0.001)
 	for path in paths:
 		try:
-			with open(path, "rb") as f:
-				data = f.read()
-		except FileNotFoundError:
-			continue
+			data = read(path)
 		except OSError as e:
 			seen["unreadable"] = seen["unreadable"][:4] + [repr(e)]
+			continue
+		if data is None:
 			continue
 		seen["reads"] += 1
 		if not data:
 			seen["empty"] += 1
 		elif not data.endswith(b"\n"):
 			seen["partial"] = seen["partial"][:4] + [data.decode("utf-8", "replace")]
+		if rig.read_text(path) == "":
+			seen["read_text_empty"] += 1
 print(json.dumps(seen))
 '''
 
@@ -414,7 +431,7 @@ def test_a_reader_without_the_guard_never_finds_a_lock_file_empty_or_half_writte
 	# finds no job= in it (CI on rig-lock#18, 16 December 2026: gpu.lock read as '' just after a job started)
 	paths = [root / "gpu.lock", root / "gpu0.lock"]
 	ready, stop = root / "reader-ready", root / "reader-stop"
-	reader = subprocess.Popen([sys.executable, "-c", READER] + [str(p) for p in paths] + [str(ready), str(stop)],
+	reader = subprocess.Popen([sys.executable, "-c", READER, LOCK_DIR, str(ready), str(stop)] + [str(p) for p in paths],
 		stdout=subprocess.PIPE, text=True)
 	until(ready.exists, what="the reader")
 	try:
@@ -432,6 +449,7 @@ def test_a_reader_without_the_guard_never_finds_a_lock_file_empty_or_half_writte
 		stop.write_text("")
 	seen = json.loads(reader.communicate(timeout=60)[0])
 	assert seen["reads"] > 100 and seen["empty"] == 0 and not seen["partial"] and not seen["unreadable"], seen
+	assert seen["read_text_empty"] == 0, seen
 	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
 
 
