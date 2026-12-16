@@ -145,7 +145,10 @@ remote() {
 		"$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" "bash -c $(q "$script")" < /dev/null
 	else
 		local enc
-		enc=$(printf '%s' "try { \$ErrorActionPreference = 'Stop'
+		# No progress records: Windows PowerShell writes them to a redirected stderr as CLIXML ("Preparing modules
+		# for first use"), which only buries the step's own lines
+		enc=$(printf '%s' "\$ProgressPreference = 'SilentlyContinue'
+try { \$ErrorActionPreference = 'Stop'
 $script
 } catch { 'ERROR: ' + \$_; exit 1 }" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
 		"$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" \
@@ -156,6 +159,15 @@ $script
 show() { printf '%s\n' "$2" | sed "s/^/  [$1] /"; }
 exit_of() { printf '%s\n' "$1" | sed -n 's/^push\.sh exit: \([0-9]*\).*/\1/p' | tail -n 1; }
 field() { printf '%s\n' "$1" | sed -n "s/^push\\.sh $2: //p" | tail -n 1; }
+# Why a rig was busy, in the words of whatever refused: rig.py run or install, or install.sh/.ps1 (an experiment
+# machine's idle rule, a held rig, a program using the GPU); else the check's own PENDING line
+busy_reason() {
+	printf '%s\n' "$1" | sed -E 's/^[0-9:]+ //' | awk '
+		/^rig in use outside rig\.py:/ { getline more; sub(/^ +/, "", more); print $0 " " more; found = 1; exit }
+		/^(rig\.py (run|install): not now|rig busy: |rig held|a rig\.py run, hold or install|gpu\.lock exists)/ { print; found = 1; exit }
+		/^PENDING: / && pending == "" { pending = $0 }
+		END { if (!found) print (pending != "" ? pending : "the rig was busy") }'
+}
 
 # The steps on Linux (and macOS), in bash
 lx_dir='"$HOME"/'$folder
@@ -271,7 +283,7 @@ advance() {
 				if [ "$rc" = 0 ]; then
 					NEW[i]=$(field "$out" new) STEP[i]=check
 				elif [ "$rc" = 75 ]; then
-					BUSY[i]=$(printf '%s\n' "$out" | grep -v '^push\.sh ' | grep -m1 -iE 'held|busy|runs or waits|refus' || echo "the rig was busy")
+					BUSY[i]=$(busy_reason "$out")
 					return 75
 				else
 					VERDICT[i]="not installed: $(printf '%s\n' "$out" | grep -m1 '^ERROR: ' || echo "install exit ${rc:-?, no answer}")"
@@ -298,7 +310,7 @@ advance() {
 					RESULT[i]=pending STEP[i]=done
 					return 0
 				elif [ "$rc" = 75 ]; then
-					BUSY[i]=$(printf '%s\n' "$out" | grep -m1 '^PENDING: ' || echo "the rig was busy")
+					BUSY[i]=$(busy_reason "$out")
 					return 75
 				elif [ "$rc" = 0 ]; then
 					# The run log's last line, as check.sh prints it (shown in full above): its verdict, and a CPU held

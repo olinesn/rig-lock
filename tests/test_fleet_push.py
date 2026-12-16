@@ -102,7 +102,9 @@ case $2 in
 		printf 'version: %s\ncommit: %s (said)\n' "${PUSH_TEST_NEW:-1111111111}" "$4" > "$RIG_ROOT/RIG_INSTALLED"
 		exit "${PUSH_TEST_INSTALL_EXIT:-0}" ;;
 	run)
-		if [ "$(count run)" -lt "${PUSH_TEST_RUN_BUSY:-0}" ]; then echo "rig busy: held by someone's test"; exit 75; fi
+		says=$PUSH_TEST_RUN_BUSY_SAYS
+		[ -n "$says" ] || says="17:40:01 rig busy: held by someone's test"
+		if [ "$(count run)" -lt "${PUSH_TEST_RUN_BUSY:-0}" ]; then echo "$says"; exit 75; fi
 		mkdir -p "$5"
 		printf 'rig.py ran the check\n%s\n' "${PUSH_TEST_VERDICT:-RIG_CLEAN}" > "$5/check.rig.log"
 		exit 0 ;;
@@ -317,7 +319,8 @@ def test_check_waits_while_the_rig_is_busy(lab):
 	lab.host("evo", env={"PUSH_TEST_RUN_BUSY": "1"})
 	r = lab.push(lab.lock_commit, "evo")
 	assert r.returncode == 0, r.stdout + r.stderr
-	assert "PENDING: the rig was busy; run check.sh again when it is free; trying again" in r.stdout
+	# rig.py's own reason, not check.sh's "the rig was busy"
+	assert "GMKtec EVO-X2: rig busy: held by someone's test; trying again" in r.stdout
 	assert table(r.stdout)["GMKtec EVO-X2"] == ("%s -> %s" % (OLD, NEW), "RIG_CLEAN", "removed")
 
 
@@ -327,7 +330,7 @@ def test_a_rig_busy_past_the_wait_is_pending(lab):
 	assert r.returncode == 75, r.stdout + r.stderr
 	version, check, folder = table(r.stdout)["GMKtec EVO-X2"]
 	assert version == "%s -> %s" % (OLD, NEW) and folder == "kept"
-	assert check.startswith("PENDING: rig busy for 0 min (PENDING: the rig was busy")
+	assert check == "PENDING: rig busy for 0 min (rig busy: held by someone's test)"
 	assert "Pending: GMKtec EVO-X2: not done until its check runs" in r.stdout
 	# The check to run there later, as it is
 	assert "    bash ~/rig-lock-%s/check.sh %s --hours any\n" % (lab.lock_commit, lab.lock_commit) in r.stdout
@@ -417,7 +420,9 @@ def test_windows_machine_installed_checked_and_cleaned(lab):
 	assert not (d / "home" / ("rig-lock-" + lab.lock_commit)).exists()
 	steps = calls(d).split("\n----\n")
 	scripts = [s for s in steps if s.strip() and s != "tar -xf -"]
-	assert scripts and all(s.startswith("try { $ErrorActionPreference = 'Stop'") and "'ERROR: ' + $_" in s for s in scripts)
+	# Each step: no progress records (Windows PowerShell's CLIXML on stderr), and inside try/catch
+	assert scripts and all(s.startswith("$ProgressPreference = 'SilentlyContinue'\ntry { $ErrorActionPreference = 'Stop'")
+		and "'ERROR: ' + $_" in s for s in scripts)
 	assert "install --commit %s --owner the owner's test" % lab.lock_commit in (d / "python.log").read_text()
 	never_allowed(lab)
 
@@ -477,7 +482,7 @@ def test_windows_busy_without_a_panel_waits(lab):
 		env={"PUSH_TEST_RUN_BUSY": "1"})
 	r = lab.push(lab.lock_commit, "pc1")
 	assert r.returncode == 0, r.stdout + r.stderr
-	assert "Experiment PC 1: PENDING: the rig was busy; run check.ps1 again when it is free; trying again" in r.stdout
+	assert "Experiment PC 1: rig busy: held by someone's test; trying again" in r.stdout
 	assert table(r.stdout)["Experiment PC 1"][1:] == ("RIG_CLEAN", "removed")
 
 
@@ -514,3 +519,13 @@ def test_windows_outside_the_hours_with_a_panel_open_says_so(lab):
 	assert table(r.stdout)["Experiment PC 1"][1:] == (
 		"PENDING: outside its test hours (18:00-09:00); campy panel open now (pid 4000)", "kept")
 	never_allowed(lab)
+
+
+def test_an_experiment_machine_in_use_says_why(lab):
+	# Found on the Dell Pro Tower Plus on 16 December: rig.py run refused for its 15-minute idle rule, and push.sh's
+	# lines said only "PENDING: the rig was busy"
+	why = "rig.py run: not now on this experiment machine: someone may be using it: session 2 (me, Disc, idle 2 min), under 15 min"
+	lab.host("pc1", model="Experiment PC 1", env={"PUSH_TEST_RUN_BUSY": "1000", "PUSH_TEST_RUN_BUSY_SAYS": why})
+	r = lab.push("--wait", "0", lab.lock_commit, "pc1")
+	assert r.returncode == 75, r.stdout + r.stderr
+	assert table(r.stdout)["Experiment PC 1"][1] == "PENDING: rig busy for 0 min (%s)" % why
