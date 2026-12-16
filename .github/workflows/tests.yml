@@ -24,7 +24,8 @@ jobs:
         # Ubuntu 24.04, not ubuntu-latest: on 2026-11-05 ubuntu-latest became 26.04, which has no
         # Python 3.9 for setup-python
         os: [ubuntu-24.04]
-        # 3.9: the oldest rig.py runs on (macOS's /usr/bin/python3 is 3.9). 3.12: the Windows machines'
+        # 3.9: the oldest rig.py runs on. It isn't macOS's own 3.9, which differs from it (time.monotonic() starts near
+        # 0 in each process there): the macos job below runs that one. 3.12: the Windows machines'
         python: ["3.9", "3.12"]
         include:
           # The Windows machines
@@ -48,3 +49,29 @@ jobs:
         # On one worker: most tests run rig.py, which looks at every process on the machine and its CPU and disk
         # load, so they are marked 'alone' and skip themselves under pytest-xdist (tests/conftest.py)
         run: python -m pytest -q -rs --durations=15 tests
+
+  macos:
+    # The Mac's installed lock runs under Apple's own /usr/bin/python3 (rig.sh, rig_guard.sh, the hook), not a
+    # setup-python build, so this job runs the suite under that one: the Command Line Tools' Python 3.9, as on the Mac.
+    # /usr/bin/python3 is a shim that runs the Python of the developer folder xcode-select names, which on the runner is
+    # Xcode's; DEVELOPER_DIR points it at the Command Line Tools instead
+    name: Apple's Python on macOS
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Library/Developer/CommandLineTools
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which Python
+        # Fails if /usr/bin/python3 doesn't run the Command Line Tools' own Python
+        run: |
+          /usr/bin/python3 -c 'import sys; print(sys.version); print(sys.executable)'
+          /usr/bin/python3 -c 'import sys; sys.exit(not sys.executable.startswith("/Library/Developer/CommandLineTools/"))'
+      - name: Install pytest
+        # For this user only (~/Library/Python/3.9): the Command Line Tools' folder belongs to root
+        run: /usr/bin/python3 -m pip install --user --disable-pip-version-check pytest
+      - name: Test
+        run: /usr/bin/python3 -m pytest -q -rs --durations=15 tests
