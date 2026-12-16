@@ -378,12 +378,16 @@ def test_a_waiting_rig_py_stands_in_line_and_leaves_it_once_it_has_the_lock(root
 # A reader of the lock files that doesn't take the guard, as rig.py status, rig_guard.ps1 (its job= in gpu.lock),
 # rig_hold.ps1 and rig_desktop.ps1 read them: reads them over and over until <stop> exists, then prints how many
 # reads found a file, and those that found it empty, without its last line end (half written) or unreadable
+# (on Windows with a pause between rounds: there a reader's open handle stops rig.py's replace, which retry tries
+# again 50 ms later, so a reader that never let go would slow every write, and past 2 s it is written in place)
 READER = r'''
-import json, os, sys
+import json, os, sys, time
 paths, ready, stop = sys.argv[1:-2], sys.argv[-2], sys.argv[-1]
 seen = {"reads": 0, "empty": 0, "partial": [], "unreadable": []}
 open(ready, "w").close()
 while not os.path.exists(stop):
+	if sys.platform == "win32":
+		time.sleep(0.001)
 	for path in paths:
 		try:
 			with open(path, "rb") as f:
