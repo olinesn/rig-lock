@@ -61,7 +61,21 @@ def test_it_waits_for_the_file_to_appear(wait, tmp_path):
 
 def test_no_done_file_in_time(wait, tmp_path):
 	r = wait("labpc", tmp_path / "t.20261215-231502-a3f9.done", 0)
-	assert r.returncode == 124 and "no " in r.stderr, r.stdout + r.stderr
+	assert r.returncode == 69 and "no " in r.stderr, r.stdout + r.stderr
+
+
+# rig_desktop.ps1's own exit codes (its header): 0-2, 10-19, 75 refused by rig.py, 124 the run's -TimeLimit
+RIG_DESKTOP_CODES = {0, 1, 2, 75, 124} | set(range(10, 20))
+
+
+def test_a_run_at_its_time_limit_and_no_done_file_exit_apart(wait, tmp_path):
+	"""rig_desktop.ps1 ends a run at its -TimeLimit with 124; the waiter giving up must not look like that."""
+	d = tmp_path / "t.20261215-231502-a3f9.done"
+	done(d, 124)
+	ran = wait("labpc", d)
+	assert ran.returncode == 124 and "no " not in ran.stderr, ran.stdout + ran.stderr
+	gave_up = wait("labpc", tmp_path / "t.20261215-231502-b7c2.done", 0)
+	assert gave_up.returncode not in RIG_DESKTOP_CODES, gave_up.returncode
 
 
 def test_an_exit_code_outside_0_to_255(wait, tmp_path):
