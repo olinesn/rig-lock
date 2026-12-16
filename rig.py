@@ -2233,14 +2233,22 @@ SHARED = "per-gpu"  # the first word of gpu.lock's line while runs hold single G
 QUEUE = "rig-queue"  # one ticket per waiting rig.py (or rig_hold.ps1): '<time ns since 1970, 20 digits>-<pid>'
 
 def read_text(path):
-	"""A lock file's line; None if there is no file, '' if it can't be read this moment (being written or deleted)."""
-	try:
-		with open(path, encoding="utf-8", errors="replace") as f:
-			return f.read().strip()
-	except FileNotFoundError:
-		return None
-	except OSError:
-		return ""
+	"""A lock file's line; None if there is no file, '' if it is empty (rig_hold.ps1 writes its line once it has
+	created the file; rig.py's are whole at once) or can't be read. On Windows a file that another process is
+	replacing or deleting refuses to open for that moment (PermissionError): it is read again 10 ms later, for up
+	to 0.2 s, as rig_hold.ps1, rig_desktop.ps1 and rig_guard.ps1 read it again."""
+	for i in range(20):
+		try:
+			with open(path, encoding="utf-8", errors="replace") as f:
+				return f.read().strip()
+		except FileNotFoundError:
+			return None
+		except PermissionError:
+			if not WINDOWS or i == 19:
+				return ""
+			time.sleep(0.01)
+		except OSError:
+			return ""
 
 def file_age(path):
 	try:
@@ -2248,11 +2256,53 @@ def file_age(path):
 	except OSError:
 		return 0.0
 
+def line_file(path, line):
+	"""A new file beside path holding line, whole, for write_line or create_line to put in its place. A file of the
+	same name left by a rig.py that died is removed first, never opened: it may be another name of a lock file."""
+	tmp = "%s.%d.tmp" % (path, os.getpid())
+	with contextlib.suppress(FileNotFoundError):
+		retry(os.remove, tmp)
+	with open(tmp, "x", encoding="utf-8") as f:
+		f.write(line + "\n")
+	return tmp
+
 def write_line(path, line):
+	"""Replace path's line at once: a reader without the guard (rig.py status, rig_guard.ps1, rig_hold.ps1,
+	rig_desktop.ps1) finds the old line or the new one, never an empty file or half a line, as it would if the
+	file were truncated and written in place. On Windows a reader's open handle stops the replace; one that keeps
+	it open past retry's 2 s (Get-Content -Wait) doesn't stop the write: the line is then written in place."""
+	tmp = line_file(path, line)
+	try:
+		retry(os.replace, tmp, path)
+		return
+	except PermissionError:
+		pass
+	finally:
+		with contextlib.suppress(OSError):
+			os.remove(tmp)  # there still if the replace failed
 	def write():
 		with open(path, "w", encoding="utf-8") as f:
 			f.write(line + "\n")
 	retry(write)
+
+def create_line(path, line):
+	"""Create path holding line, whole, only if it is absent (as O_EXCL would, without the moment an O_EXCL file
+	is empty): True if created, False if path exists. Something without the guard (rig_hold.ps1, a line written by
+	hand) may create it at the same moment; its line is never written over. POSIX: a hard link, which fails if path
+	exists. Windows: a rename, which fails there if path exists, and leaves no second name of the file, which a
+	reader's open handle would keep rig.py from removing."""
+	tmp = line_file(path, line)
+	try:
+		if WINDOWS:
+			retry(os.rename, tmp, path)
+		else:
+			os.link(tmp, path)
+		return True
+	except FileExistsError:
+		return False
+	finally:
+		with contextlib.suppress(OSError):
+			os.remove(tmp)
 
 def line_state(text, age):
 	"""A lock line's state, as rig.py has always read gpu.lock: 'free' (no file), 'held' (its rig.py or its job
@@ -2390,8 +2440,9 @@ def ticket_text(f):
 		f.get("since", "?"))
 
 class FileLock:
-	"""Windows (or RIG_LOCK=file): ROOT/gpu.lock, created only if it is absent (O_EXCL, CreateNew),
-	one line long: '<owner> <tag> since <date time> rigpid=<pid> rigstart=<t> [job=<job> pid=<pid> pidstart=<t>]'.
+	"""Windows (or RIG_LOCK=file): ROOT/gpu.lock, created only if it is absent (create_line; rig_hold.ps1's
+	CreateNew), and written whole at once (create_line, write_line), so a reader never finds it empty; one line
+	long: '<owner> <tag> since <date time> rigpid=<pid> rigstart=<t> [job=<job> pid=<pid> pidstart=<t>]'.
 	It counts as free once both pids have ended, so a crash leaves nothing to clean up. A line
 	without rigpid was written by hand, and holds the rig until its writer deletes it (or break).
 
@@ -2448,11 +2499,8 @@ class FileLock:
 		want = shared_line([h for h in gpu_holders() if h["state"] == "held"])
 		text = self.text()
 		if want and text is None:
-			try:
-				os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o664))
-			except FileExistsError:  # written this moment by something that doesn't use the guard
+			if not create_line(self.path, want):  # written this moment by something that doesn't use the guard
 				return notes
-			write_line(self.path, want)
 		elif want and is_shared(text) and text != want:
 			write_line(self.path, want)
 		elif not want and is_shared(text) and not gpu_holders():
@@ -2486,13 +2534,11 @@ class FileLock:
 		ahead = self.ahead()
 		if ahead:
 			return "%s is free, but in line before this run: %s" % (want_text(self.want), "; ".join(ticket_text(f) for f in ahead))
-		try:
-			fd = os.open(self.mine, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o664)
-		except FileExistsError:  # written this moment by something that doesn't use the guard
-			return self.describe("hand", read_text(self.mine) or "")
-		os.close(fd)
 		self.since = time.strftime("%F %T")
-		self._record()
+		line = self._line()
+		if not create_line(self.mine, line):  # written this moment by something that doesn't use the guard
+			return self.describe("hand", read_text(self.mine) or "")
+		self.line = line
 		if self.gpu is not None:
 			self.sync()
 			if not is_shared(self.text()):  # gpu.lock written this moment by something without the guard
@@ -2543,12 +2589,16 @@ class FileLock:
 			self.drop_ticket()
 			raise
 
-	def _record(self, job=None, pid=None, note=""):
+	def _line(self, job=None, pid=None, note=""):
 		line = "%s %s since %s rigpid=%d rigstart=%d" % (self.owner, self.tag, self.since, os.getpid(), proc_start(os.getpid()) or 0)
 		if job:  # pid None: the job is about to start
 			line += " job=%s %s" % (job, "starting" if pid is None else "pid=%d pidstart=%d" % (pid, proc_start(pid) or 0))
-		write_line(self.mine, line + note)
-		self.line = line + note
+		return line + note
+
+	def _record(self, job=None, pid=None, note=""):
+		line = self._line(job, pid, note)
+		write_line(self.mine, line)
+		self.line = line
 
 	def record(self, job=None, pid=None, note=""):
 		if self.gpu is None:

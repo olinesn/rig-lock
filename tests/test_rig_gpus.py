@@ -7,7 +7,7 @@ A fake nvidia-smi on the PATH lists two GPUs, and the processes a test puts on t
 lock in-process run anywhere; whole runs where rig.py sees processes (Linux, macOS, Windows).
 """
 
-import os, re, shutil, signal, subprocess, sys, time
+import json, os, re, shutil, signal, subprocess, sys, time
 
 import pytest
 
@@ -373,6 +373,154 @@ def test_a_waiting_rig_py_stands_in_line_and_leaves_it_once_it_has_the_lock(root
 	assert time.monotonic() - t0 < 30 and not os.listdir(root / "rig-queue")
 	assert "rig busy: 'hand-written 06:00' (gpu.lock written by hand" in capsys.readouterr().out
 	lock.release()
+
+
+# A reader of the lock files that doesn't take the guard, as rig.py status, rig_guard.ps1 (its job= in gpu.lock),
+# rig_hold.ps1 and rig_desktop.ps1 read them: reads them over and over until <stop> exists, then prints how many
+# reads found a file, and those that found it empty, without its last line end (half written) or unreadable, and
+# how often rig.py's own reader (read_text) found it empty. On Windows a file being replaced or deleted refuses to
+# open for that moment: a refused read is tried again 10 ms later, as those readers do (refused counts them). And
+# there it pauses between rounds: a reader's open handle stops rig.py's replace, which retry tries again 50 ms
+# later, so a reader that never let go would slow every write, and past 2 s it is written in place
+READER = r'''
+import json, os, sys, time
+lock_dir, ready, stop, paths = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+sys.path.insert(0, lock_dir)
+import rig
+seen = {"reads": 0, "empty": 0, "partial": [], "unreadable": [], "refused": 0, "read_text_empty": 0}
+def read(path):
+	for i in range(20):
+		try:
+			with open(path, "rb") as f:
+				return f.read()
+		except FileNotFoundError:
+			return None
+		except PermissionError:
+			seen["refused"] += 1
+			if i == 19:
+				raise
+			time.sleep(0.01)
+open(ready, "w").close()
+while not os.path.exists(stop):
+	if sys.platform == "win32":
+		time.sleep(0.001)
+	for path in paths:
+		try:
+			data = read(path)
+		except OSError as e:
+			seen["unreadable"] = seen["unreadable"][:4] + [repr(e)]
+			continue
+		if data is None:
+			continue
+		seen["reads"] += 1
+		if not data:
+			seen["empty"] += 1
+		elif not data.endswith(b"\n"):
+			seen["partial"] = seen["partial"][:4] + [data.decode("utf-8", "replace")]
+		if rig.read_text(path) == "":
+			seen["read_text_empty"] += 1
+print(json.dumps(seen))
+'''
+
+
+@runs
+def test_a_reader_without_the_guard_never_finds_a_lock_file_empty_or_half_written(root):
+	# A run on one GPU writes gpu<N>.lock and gpu.lock's per-gpu line when it takes the lock, rewrites both when its
+	# job starts (the line names the job), and a run for the whole machine writes gpu.lock. Each reader outside the
+	# guard must find the whole line or no file: an empty gpu.lock reads as written by hand, and a guarded script
+	# finds no job= in it (CI on rig-lock#18, 16 December 2026: gpu.lock read as '' just after a job started)
+	paths = [root / "gpu.lock", root / "gpu0.lock"]
+	ready, stop = root / "reader-ready", root / "reader-stop"
+	reader = subprocess.Popen([sys.executable, "-c", READER, LOCK_DIR, str(ready), str(stop)] + [str(p) for p in paths],
+		stdout=subprocess.PIPE, text=True)
+	until(ready.exists, what="the reader")
+	try:
+		for k in range(100):
+			a = rig.FileLock(0)
+			a.acquire("alice", "render", no_wait=True)  # gpu0.lock, then gpu.lock's per-gpu line
+			for j in range(5):
+				a.record("render-%d-%d" % (k, j), None)  # both lines name the job
+			a.release()
+			w = rig.FileLock()
+			w.acquire("carol", "bench", no_wait=True)  # gpu.lock with the whole machine's line
+			w.record("bench-%d" % k, None)
+			w.release()
+	finally:
+		stop.write_text("")
+	seen = json.loads(reader.communicate(timeout=60)[0])
+	assert seen["reads"] > 100 and seen["empty"] == 0 and not seen["partial"] and not seen["unreadable"], seen
+	assert seen["read_text_empty"] == 0, seen
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+@runs
+def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over(root, monkeypatch):
+	# rig_hold.ps1 (and a line written by hand) create gpu.lock without the guard: if one appears between rig.py's
+	# look and its write, rig.py's write must fail, not replace it
+	def appears(name, line):
+		def ahead(self):
+			(root / name).write_text(line + "\n")
+			return []
+		return ahead
+	for gpu, name in ((None, "gpu.lock"), (0, "gpu0.lock")):
+		with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+			m.setattr(rig.FileLock, "ahead", appears(name, "dave screen since 06:00"))
+			with pytest.raises(SystemExit) as e:
+				rig.FileLock(gpu).acquire("carol", "bench", no_wait=True)
+		assert e.value.code == 75 and (root / name).read_text() == "dave screen since 06:00\n"
+		os.remove(root / name)
+	# The per-gpu line: sync creates gpu.lock only if it is still absent
+	a = rig.FileLock(0)
+	a.acquire("alice", "render", no_wait=True)
+	try:
+		os.remove(a.path)
+		looked = rig.FileLock.text
+		def text(self):
+			found = looked(self)
+			(root / "gpu.lock").write_text("dave screen since 06:00\n")
+			return found
+		with monkeypatch.context() as m:
+			m.setattr(rig.FileLock, "text", text)
+			with rig.guarded(a.path):
+				a.sync()
+		assert (root / "gpu.lock").read_text() == "dave screen since 06:00\n"
+	finally:
+		a.release()
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+def test_a_reader_that_keeps_a_lock_file_open_doesnt_stop_its_line_being_written(root, monkeypatch):
+	# On Windows a reader's open handle stops the replace (PermissionError); one that keeps the file open past
+	# retry's 2 s (Get-Content -Wait) must not stop rig.py writing its line, as it never did
+	path = root / "gpu0.lock"
+	path.write_text("alice render since 2026-12-16 06:00:00\n")
+	def held(src, dst):
+		raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+	with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+		m.setattr(rig.os, "replace", held)
+		m.setattr(rig.time, "sleep", lambda seconds: None)
+		rig.write_line(str(path), "alice render since 2026-12-16 06:00:00 job=render-1 starting")
+	assert path.read_text() == "alice render since 2026-12-16 06:00:00 job=render-1 starting\n"
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+def test_rig_py_reads_again_a_lock_file_that_windows_refuses_for_a_moment(root, monkeypatch):
+	# On Windows a file that another process is replacing or deleting refuses to open for that moment
+	# (PermissionError, as CI's Windows job saw on rig-lock#20): rig.py must read it again, not take it for empty
+	path = root / "gpu.lock"
+	path.write_text("alice render since 2026-12-16 06:00:00 rigpid=1 rigstart=1\n")
+	refused = []
+	def refuse_twice(*args, **kwargs):
+		if len(refused) < 2:
+			refused.append(args[0])
+			raise PermissionError(13, "Permission denied")
+		return open(*args, **kwargs)
+	with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+		m.setattr(rig, "WINDOWS", True)
+		m.setattr(rig, "open", refuse_twice, raising=False)
+		m.setattr(rig.time, "sleep", lambda seconds: None)
+		assert rig.read_text(str(path)) == "alice render since 2026-12-16 06:00:00 rigpid=1 rigstart=1"
+	assert len(refused) == 2
 
 
 def fake(pid, kinds=(), name="python.exe", ppid=1, start=None, job=None, gpus=()):
