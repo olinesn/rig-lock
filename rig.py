@@ -2650,7 +2650,7 @@ def log_containers(log, ctrs, error=None):
 def wait_quiet(w, args):
 	"""Wait until nothing outside w's job uses a device or loads the CPU or disk; exit 75 instead with --no-wait.
 	The rig is ours by then, but something started without rig.py may still be at work."""
-	said = 0
+	said = None  # time.monotonic()'s zero is any time: macOS's own Python 3.9 starts it near 0 in each process
 	w.sample()
 	while True:
 		time.sleep(PERIOD)
@@ -2665,7 +2665,7 @@ def wait_quiet(w, args):
 				say("  " + describe(p))
 			say("  load: " + load_text(load))
 			sys.exit(75)
-		if time.monotonic() - said > 30:
+		if said is None or time.monotonic() - said > 30:
 			said = time.monotonic()
 			say("%s in use outside rig.py, waiting:" % time.strftime("%H:%M:%S"))
 			for p in users:

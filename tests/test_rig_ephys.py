@@ -91,6 +91,25 @@ def test_run_waits_for_spikeglx_and_no_wait_exits_75(machine, capsys):
 	assert len(looks) == 4
 
 
+def test_run_says_what_it_waits_for_whatever_the_monotonic_clock_started_at(machine, monkeypatch, capsys):
+	# Python leaves time.monotonic()'s zero open: macOS's own /usr/bin/python3 (3.9.6) starts it near 0 in each
+	# process, where Homebrew's and Linux's count from boot. A run that waited then said nothing for its first 30 s
+	machine[500] = fake(500, {"ephys"}, "SpikeGLX.exe")
+	real, t0 = time.monotonic, time.monotonic()
+	monkeypatch.setattr(rig.time, "monotonic", lambda: real() - t0)
+	looks = []
+	scan = rig.scan
+	def closing(own=()):
+		looks.append(1)
+		if len(looks) >= 4:
+			machine.pop(500, None)  # SpikeGLX closed after 3 looks
+		return scan(own)
+	monkeypatch.setattr(rig, "scan", closing)
+	rig.wait_quiet(rig.Watch(), args())
+	out = capsys.readouterr().out
+	assert "in use outside rig.py, waiting:" in out and "500 ephys SpikeGLX.exe" in out, out
+
+
 def test_allow_ephys_leaves_it_out_but_not_what_else_it_uses(machine):
 	machine[500] = fake(500, {"ephys"}, "SpikeGLX.exe")
 	machine[501] = fake(501, {"ephys", "trigger"}, "open-ephys.exe")  # with a COM port open too
