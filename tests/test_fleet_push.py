@@ -39,8 +39,12 @@ cfg = json.load(open(os.path.join(d, "host.json")))
 home = os.path.join(d, "home")
 env = dict(os.environ, HOME=home, RIG_ROOT=os.path.join(d, "root"), PUSH_TEST_HOST_DIR=d)
 shims = os.environ["PUSH_TEST_SHIMS"]
-env["PATH"] = os.pathsep.join([os.path.join(shims, "host")] + ([] if cfg.get("no_powershell") else
-	[os.path.join(shims, "powershell")]) + [env["PATH"]])
+path = env["PATH"].split(os.pathsep)
+if cfg.get("no_powershell"):  # a Windows with no powershell to run the scripts with: none of the machine's either
+	path = [p for p in path if not os.access(os.path.join(p, "powershell"), os.X_OK)]
+else:
+	path.insert(0, os.path.join(shims, "powershell"))
+env["PATH"] = os.pathsep.join([os.path.join(shims, "host")] + path)
 env.update(cfg.get("env", {}))
 
 
