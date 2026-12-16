@@ -14,10 +14,14 @@
 # rig.py allow or RIG_ALLOW: running a test outside a machine's hours needs the owner's OK each time.
 #
 # The machines come from a file outside this repository (host names stay out of it), one line each:
-#   <ssh host> <linux|windows> <test hours: HH:MM-HH:MM[,...]|any> <make and model, the name in the table>
+#   <ssh host> <linux|windows|local> <test hours: HH:MM-HH:MM[,...]|any> <make and model, the name in the table>
+# "local" is the machine push.sh runs on (the Mac): the same steps as on Linux, without ssh; its first word is only
+# a name for the command line. Don't run push.sh inside a rig run of this machine: install.sh would find the rig held.
 # Windows machines are reached through PowerShell (-EncodedCommand, every step inside try/catch, so an error is
 # printed, not hidden in CLIXML); their OpenSSH default shell must be cmd (Windows' default), which hands the tar
-# stream to tar.exe.
+# stream to tar.exe. A Windows check that finds the rig busy looks once for an open campy session panel (a python.exe
+# that counts as a GPU user while it stays open, README.md step 3): if there is one, the machine is PENDING at once,
+# without waiting, since running the check beside it (RIG_ALLOW=gpu) needs the owner's OK.
 #
 # Options:
 #   --owner NAME      whom install records, and the check's run's owner (default RIG_OWNER, else "fleet push.sh")
@@ -76,17 +80,20 @@ repo=${RIG_PUSH_REPO:-$(git -C "$here" rev-parse --show-toplevel 2> /dev/null)}
 # The machines: every host asked for must be in the file, with a kind and test hours check.sh would take
 [ -f "$machines" ] || die "no machines file $machines: one line per machine, <ssh host> <linux|windows> <test hours> <make and model> (README.md)"
 range='([01]?[0-9]|2[0-3]):[0-5][0-9]-([01]?[0-9]|2[0-3]):[0-5][0-9]'
-H=() KIND=() HOURS=() NAME=()
+H=() KIND=() OSK=() HOURS=() NAME=()
 for host in "${args[@]:1}"; do
 	line=$(awk -v h="$host" '$1 == h { print; exit }' "$machines")
 	[ -n "$line" ] || die "$host isn't in $machines"
 	read -r _ kind hours name <<< "$line"
-	case $kind in linux | windows) ;; *) die "$host: '$kind' is not linux or windows ($machines)" ;; esac
+	case $kind in linux | windows | local) ;; *) die "$host: '$kind' is not linux, windows or local ($machines)" ;; esac
 	if [ "$hours" != any ] && ! [[ $hours =~ ^$range(,$range)*$ ]]; then
 		die "$host: test hours '$hours' are not HH:MM-HH:MM[,...] or any ($machines)"
 	fi
 	[ -n "$name" ] || die "$host: no make and model ($machines)"
-	H+=("$host") KIND+=("$kind") HOURS+=("$hours") NAME+=("$name")
+	# The folder's kind: the Linux one (bash scripts and the waiter) for Linux, macOS and this machine
+	osk=linux
+	[ "$kind" = windows ] && osk=windows
+	H+=("$host") KIND+=("$kind") OSK+=("$osk") HOURS+=("$hours") NAME+=("$name")
 done
 
 # Step 1: the folders, from git
@@ -132,7 +139,9 @@ pq() { local sq="'"; printf "'%s'" "${1//$sq/$sq$sq}"; }
 # remote <i> <script>: run a script on machine i (bash there; PowerShell on Windows, inside try/catch), stdin closed
 remote() {
 	local i=$1 script=$2
-	if [ "${KIND[i]}" = linux ]; then
+	if [ "${KIND[i]}" = local ]; then
+		bash -c "$script" < /dev/null
+	elif [ "${KIND[i]}" = linux ]; then
 		"$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" "bash -c $(q "$script")" < /dev/null
 	else
 		local enc
@@ -182,9 +191,15 @@ $ps_version
 $(ps_run install.ps1 "'$commit' $(pq "$owner")")
 \"push.sh new: \$(V)\"
 \"push.sh exit: \$rc\""
+# A check the rig was busy for: is an open campy session panel why? (Read-only; any failure here just means "don't know")
 ps_check() { echo "$ps_dir
 \$env:RIG_OWNER = $(pq "$owner")
 $(ps_run check.ps1 "'$commit' -Hours $(pq "$1")")
+if (\$rc -eq 75) {
+	try {
+		Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -match 'campy\.session\s+panel' } | ForEach-Object { 'push.sh panel: ' + \$_.ProcessId }
+	} catch { 'push.sh panel probe failed: ' + \$_ }
+}
 \"push.sh exit: \$rc\""; }
 ps_verify="$ps_dir
 Get-ChildItem -File \$d | ForEach-Object { (Get-FileHash -Algorithm SHA256 \$_.FullName).Hash.ToLower() + '  ' + \$_.Name }
@@ -195,7 +210,9 @@ Remove-Item -Recurse -Force \$d
 
 if [ $dry = 1 ]; then
 	for i in "${!H[@]}"; do
-		echo "${NAME[i]} (${KIND[i]}, test hours ${HOURS[i]}): would copy $folder to ${H[i]}, install as \"$owner\", check, and $([ $keep = 1 ] && echo keep || echo delete) the folder"
+		to=${H[i]}
+		[ "${KIND[i]}" = local ] && to="this machine's home folder"
+		echo "${NAME[i]} (${KIND[i]}, test hours ${HOURS[i]}): would copy $folder to $to, install as \"$owner\", check, and $([ $keep = 1 ] && echo keep || echo delete) the folder"
 	done
 	exit 0
 fi
@@ -203,14 +220,18 @@ fi
 # Step 1's copy: tar over ssh into the home folder, then every file's sha256 compared with what was sent
 copy() {
 	local i=$1 n out want got
-	want=$(sort "$build/${KIND[i]}.sums")
+	want=$(sort "$build/${OSK[i]}.sums")
 	for n in $(seq 1 "$tries"); do
-		(cd "$build/${KIND[i]}" && COPYFILE_DISABLE=1 tar -cf - "$folder") \
-			| "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" tar -xf -
-		if [ "${KIND[i]}" = linux ]; then out=$(remote "$i" "$lx_verify" 2>&1); else out=$(remote "$i" "$ps_verify" 2>&1); fi
+		if [ "${KIND[i]}" = local ]; then
+			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar -cf - "$folder") | (cd "$HOME" && tar -xf -)
+		else
+			(cd "$build/${OSK[i]}" && COPYFILE_DISABLE=1 tar -cf - "$folder") \
+				| "$ssh_cmd" -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 "${H[i]}" tar -xf -
+		fi
+		if [ "${OSK[i]}" = linux ]; then out=$(remote "$i" "$lx_verify" 2>&1); else out=$(remote "$i" "$ps_verify" 2>&1); fi
 		# Only the files sent: a kept folder also has check-logs
 		got=$(printf '%s\n' "$out" | tr -d '\r' | grep -E '^[0-9a-f]{64}  ' \
-			| awk 'NR == FNR { sent[$2] = 1; next } ($2 in sent)' "$build/${KIND[i]}.sums" - | sort)
+			| awk 'NR == FNR { sent[$2] = 1; next } ($2 in sent)' "$build/${OSK[i]}.sums" - | sort)
 		if [ "$got" = "$want" ]; then
 			echo "  [${NAME[i]}] copied $folder (try $n)"
 			return 0
@@ -239,7 +260,7 @@ advance() {
 				FOLDER[i]=kept STEP[i]=install ;;
 			install)
 				echo "${NAME[i]}: installing"
-				if [ "${KIND[i]}" = linux ]; then out=$(remote "$i" "$lx_install" 2>&1); else out=$(remote "$i" "$ps_install" 2>&1); fi
+				if [ "${OSK[i]}" = linux ]; then out=$(remote "$i" "$lx_install" 2>&1); else out=$(remote "$i" "$ps_install" 2>&1); fi
 				out=$(printf '%s\n' "$out" | tr -d '\r')
 				show "${NAME[i]}" "$out"
 				rc=$(exit_of "$out")
@@ -259,12 +280,18 @@ advance() {
 				fi ;;
 			check)
 				echo "${NAME[i]}: checking (test hours ${HOURS[i]})"
-				if [ "${KIND[i]}" = linux ]; then out=$(remote "$i" "$(lx_check "${HOURS[i]}")" 2>&1); else out=$(remote "$i" "$(ps_check "${HOURS[i]}")" 2>&1); fi
+				if [ "${OSK[i]}" = linux ]; then out=$(remote "$i" "$(lx_check "${HOURS[i]}")" 2>&1); else out=$(remote "$i" "$(ps_check "${HOURS[i]}")" 2>&1); fi
 				out=$(printf '%s\n' "$out" | tr -d '\r')
 				show "${NAME[i]}" "$out"
 				rc=$(exit_of "$out")
 				if [ "$rc" = 75 ] && printf '%s\n' "$out" | grep -q '^PENDING: .* is outside'; then
 					VERDICT[i]="PENDING: outside its test hours (${HOURS[i]})" RESULT[i]=pending STEP[i]=done
+					return 0
+				elif [ "$rc" = 75 ] && printf '%s\n' "$out" | grep -q '^PENDING: the rig was busy' \
+						&& printf '%s\n' "$out" | grep -q '^push\.sh panel: '; then
+					# It would stay busy: README.md step 3. Running the check beside it is the owner's call
+					VERDICT[i]="PENDING: campy panel open (pid $(field "$out" panel)); RIG_ALLOW=gpu for the check needs the owner's OK"
+					RESULT[i]=pending STEP[i]=done
 					return 0
 				elif [ "$rc" = 75 ]; then
 					BUSY[i]=$(printf '%s\n' "$out" | grep -m1 '^PENDING: ' || echo "the rig was busy")
@@ -281,7 +308,7 @@ advance() {
 			clean)
 				RESULT[i]=done STEP[i]=done
 				if [ $keep = 0 ]; then
-					if [ "${KIND[i]}" = linux ]; then out=$(remote "$i" "$lx_clean" 2>&1); else out=$(remote "$i" "$ps_clean" 2>&1); fi
+					if [ "${OSK[i]}" = linux ]; then out=$(remote "$i" "$lx_clean" 2>&1); else out=$(remote "$i" "$ps_clean" 2>&1); fi
 					out=$(printf '%s\n' "$out" | tr -d '\r')
 					if [ "$(exit_of "$out")" = 0 ]; then FOLDER[i]=removed; else FOLDER[i]="kept (removing failed)"; show "${NAME[i]}" "$out"; fi
 				fi
@@ -343,6 +370,13 @@ for i in "${!H[@]}"; do
 done
 for i in "${!H[@]}"; do
 	[ "${RESULT[i]}" = pending ] || continue
-	echo "Pending: ${NAME[i]}: not done until its check runs; run push.sh $commit for it again inside its test hours (${HOURS[i]}), its $folder kept."
+	echo "Pending: ${NAME[i]}: not done until its check runs. Its $folder is kept: inside its test hours (${HOURS[i]}), run push.sh $commit for it again, or on it (a scheduled task will do):"
+	if [ "${OSK[i]}" = windows ]; then
+		echo "    powershell -NoProfile -ExecutionPolicy Bypass -File \$HOME\\$folder\\check.ps1 $commit -Hours ${HOURS[i]}"
+		echo "  then, once it has run: Remove-Item -Recurse -Force \$HOME\\$folder"
+	else
+		echo "    bash ~/$folder/check.sh $commit --hours ${HOURS[i]}"
+		echo "  then, once it has run: rm -rf ~/$folder"
+	fi
 done
 exit $status

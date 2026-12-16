@@ -70,8 +70,14 @@ if command == "tar -xf -":
 if cfg["kind"] == "windows":
 	word = command.split()
 	assert word[:5] == ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand"], command
-	log(base64.b64decode(word[5]).decode("utf-16-le"))
-	sys.exit(subprocess.run(["@PWSH@", "-NoProfile", "-NonInteractive", "-EncodedCommand", word[5]], cwd=home,
+	text = base64.b64decode(word[5]).decode("utf-16-le")
+	log(text)
+	# Windows' process list, as Get-CimInstance Win32_Process gives it there: the python.exe command lines in
+	# host.json's "processes" (pwsh elsewhere has no Get-CimInstance)
+	cim = "function Get-CimInstance { param($ClassName, $Filter) %s }\n" % "; ".join(
+		"[pscustomobject]@{ ProcessId = %d; CommandLine = '%s' }" % (4000 + n, c) for n, c in enumerate(cfg.get("processes", [])))
+	enc = base64.b64encode((cim + text).encode("utf-16-le")).decode()
+	sys.exit(subprocess.run(["@PWSH@", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc], cwd=home,
 		env=env).returncode)
 log(command)
 sys.exit(subprocess.run(["/bin/sh", "-c", command], cwd=home, env=env).returncode)
@@ -207,7 +213,7 @@ def test_wrong_arguments(lab, a, said):
 
 
 @pytest.mark.parametrize("line,said", [
-	("evo mac any GMKtec EVO-X2", "is not linux or windows"), ("evo linux 22-06 GMKtec EVO-X2", "are not HH:MM"),
+	("evo mac any GMKtec EVO-X2", "is not linux, windows or local"), ("evo linux 22-06 GMKtec EVO-X2", "are not HH:MM"),
 	("evo linux any", "no make and model")])
 def test_wrong_machines_file(lab, line, said):
 	lab.machines.write_text(line + "\n")
@@ -314,6 +320,8 @@ def test_a_rig_busy_past_the_wait_is_pending(lab):
 	assert version == "%s -> %s" % (OLD, NEW) and folder == "kept"
 	assert check.startswith("PENDING: rig busy for 0 min (PENDING: the rig was busy")
 	assert "Pending: GMKtec EVO-X2: not done until its check runs" in r.stdout
+	# The check to run there later, as it is
+	assert "    bash ~/rig-lock-%s/check.sh %s --hours any\n" % (lab.lock_commit, lab.lock_commit) in r.stdout
 	assert (d / "home" / ("rig-lock-" + lab.lock_commit)).is_dir()
 	never_allowed(lab)
 
@@ -422,4 +430,58 @@ def test_windows_outside_the_test_hours_is_pending(lab):
 	r = lab.push(lab.lock_commit, "pc2")
 	assert r.returncode == 75, r.stdout + r.stderr
 	assert table(r.stdout)["Experiment PC 2"][1:] == ("PENDING: outside its test hours (22:00-06:00)", "kept")
+	assert ("    powershell -NoProfile -ExecutionPolicy Bypass -File $HOME\\rig-lock-%s\\check.ps1 %s -Hours 22:00-06:00\n"
+		% (lab.lock_commit, lab.lock_commit)) in r.stdout
 	never_allowed(lab)
+
+
+PANEL = "\"C:\\Users\\me\\miniconda3\\python.exe\" -m campy.session panel --config rig.yaml"
+
+
+@needs_pwsh
+def test_windows_open_campy_panel_is_pending_at_once(lab):
+	# check.ps1 finds the rig busy (every python.exe counts on Windows), and the busy python.exe is campy's session
+	# panel, which stays open between recordings: PENDING at once, not an hour of polling, and no RIG_ALLOW
+	d = lab.host("pc1", kind="windows", model="Experiment PC 1", processes=[PANEL],
+		env={"PUSH_TEST_RUN_BUSY": "1000"})
+	r = lab.push(lab.lock_commit, "pc1")
+	assert r.returncode == 75, r.stdout + r.stderr
+	assert table(r.stdout)["Experiment PC 1"] == ("%s -> %s" % (OLD, NEW),
+		"PENDING: campy panel open (pid 4000); RIG_ALLOW=gpu for the check needs the owner's OK", "kept")
+	assert "trying again" not in r.stdout
+	assert (d / "python.log").read_text().count("run --no-wait") == 1
+	never_allowed(lab)
+
+
+@needs_pwsh
+def test_windows_busy_without_a_panel_waits(lab):
+	# Another python.exe (not the panel): an ordinary busy rig, tried again
+	lab.host("pc1", kind="windows", model="Experiment PC 1", processes=["python.exe train.py"],
+		env={"PUSH_TEST_RUN_BUSY": "1"})
+	r = lab.push(lab.lock_commit, "pc1")
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert "Experiment PC 1: PENDING: the rig was busy; run check.ps1 again when it is free; trying again" in r.stdout
+	assert table(r.stdout)["Experiment PC 1"][1:] == ("RIG_CLEAN", "removed")
+
+
+# local: the machine push.sh runs on (the Mac), the same steps as on Linux, without ssh
+
+def test_local_machine_installed_checked_and_cleaned(lab):
+	me = lab.path / "local"
+	for sub in ("home", "root"):
+		(me / sub).mkdir(parents=True)
+	(me / "root" / "RIG_INSTALLED").write_text("version: %s\n" % OLD)
+	with open(str(lab.machines), "a") as f:
+		f.write("mac local any Mac\n")
+	shims = lab.path / "shims"
+	e = dict(HOME=str(me / "home"), RIG_ROOT=str(me / "root"), RIG_PYTHON=str(shims / "python"),
+		PUSH_TEST_HOST_DIR=str(me), PATH=str(shims / "host") + os.pathsep + os.environ["PATH"])
+	r = lab.push("--dry-run", lab.lock_commit, "mac", **e)
+	assert "Mac (local, test hours any): would copy rig-lock-%s to this machine's home folder" % lab.lock_commit in r.stdout
+	r = lab.push(lab.lock_commit, "mac", **e)
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert table(r.stdout) == {"Mac": ("%s -> %s" % (OLD, NEW), "RIG_CLEAN", "removed")}
+	assert "install --commit %s" % lab.lock_commit in (me / "python.log").read_text()
+	assert (me / "root" / "rig-desktop-wait.sh").exists()
+	assert not (me / "home" / ("rig-lock-" + lab.lock_commit)).exists()
+	assert not list((lab.path / "hosts").iterdir())  # no ssh
