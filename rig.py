@@ -2262,14 +2262,21 @@ def line_file(path, line):
 def write_line(path, line):
 	"""Replace path's line at once: a reader without the guard (rig.py status, rig_guard.ps1, rig_hold.ps1,
 	rig_desktop.ps1) finds the old line or the new one, never an empty file or half a line, as it would if the
-	file were truncated and written in place."""
+	file were truncated and written in place. On Windows a reader's open handle stops the replace; one that keeps
+	it open past retry's 2 s (Get-Content -Wait) doesn't stop the write: the line is then written in place."""
 	tmp = line_file(path, line)
 	try:
 		retry(os.replace, tmp, path)
-	except BaseException:
+		return
+	except PermissionError:
+		pass
+	finally:
 		with contextlib.suppress(OSError):
-			os.remove(tmp)
-		raise
+			os.remove(tmp)  # there still if the replace failed
+	def write():
+		with open(path, "w", encoding="utf-8") as f:
+			f.write(line + "\n")
+	retry(write)
 
 def create_line(path, line):
 	"""Create path holding line, whole, only if it is absent (as O_EXCL would, without the moment an O_EXCL file

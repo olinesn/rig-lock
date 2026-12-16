@@ -441,12 +441,12 @@ def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over
 			return []
 		return ahead
 	for gpu, name in ((None, "gpu.lock"), (0, "gpu0.lock")):
-		monkeypatch.setattr(rig.FileLock, "ahead", appears(name, "dave screen since 06:00"))
-		with pytest.raises(SystemExit) as e:
-			rig.FileLock(gpu).acquire("carol", "bench", no_wait=True)
+		with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+			m.setattr(rig.FileLock, "ahead", appears(name, "dave screen since 06:00"))
+			with pytest.raises(SystemExit) as e:
+				rig.FileLock(gpu).acquire("carol", "bench", no_wait=True)
 		assert e.value.code == 75 and (root / name).read_text() == "dave screen since 06:00\n"
 		os.remove(root / name)
-	monkeypatch.undo()
 	# The per-gpu line: sync creates gpu.lock only if it is still absent
 	a = rig.FileLock(0)
 	a.acquire("alice", "render", no_wait=True)
@@ -457,13 +457,28 @@ def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over
 			found = looked(self)
 			(root / "gpu.lock").write_text("dave screen since 06:00\n")
 			return found
-		monkeypatch.setattr(rig.FileLock, "text", text)
-		with rig.guarded(a.path):
-			a.sync()
+		with monkeypatch.context() as m:
+			m.setattr(rig.FileLock, "text", text)
+			with rig.guarded(a.path):
+				a.sync()
 		assert (root / "gpu.lock").read_text() == "dave screen since 06:00\n"
 	finally:
-		monkeypatch.undo()
 		a.release()
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+def test_a_reader_that_keeps_a_lock_file_open_doesnt_stop_its_line_being_written(root, monkeypatch):
+	# On Windows a reader's open handle stops the replace (PermissionError); one that keeps the file open past
+	# retry's 2 s (Get-Content -Wait) must not stop rig.py writing its line, as it never did
+	path = root / "gpu0.lock"
+	path.write_text("alice render since 2026-12-16 06:00:00\n")
+	def held(src, dst):
+		raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+	with monkeypatch.context() as m:  # only these patches end with it, not the root fixture's
+		m.setattr(rig.os, "replace", held)
+		m.setattr(rig.time, "sleep", lambda seconds: None)
+		rig.write_line(str(path), "alice render since 2026-12-16 06:00:00 job=render-1 starting")
+	assert path.read_text() == "alice render since 2026-12-16 06:00:00 job=render-1 starting\n"
 	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
 
 
