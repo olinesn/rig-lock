@@ -8,8 +8,10 @@
 #   scripts/rig-desktop-wait.sh <host> 'C:\tests\x\job.20261215-231502-a3f9.done' 90
 #
 #   RIG_WAIT_EVERY  seconds between looks (default 60)
-# Exit: the run's exit code (1 if it isn't one of 0-255), 124 no done file after [minutes] (default 180), 2 wrong
-# arguments.
+# Exit: the run's exit code (1 if it isn't one of 0-255), 69 no done file after [minutes] (default 180), 2 wrong
+# arguments. 69 (sysexits' EX_UNAVAILABLE, as rig.py's 75 is EX_TEMPFAIL) is none of rig_desktop.ps1's own codes
+# (0-2, 10-19, 75, 124: 124 is a run ended at its -TimeLimit), so a run that came to its time limit and a waiter
+# that stopped waiting don't look alike.
 set -u
 usage() { echo "usage: rig-desktop-wait.sh <ssh host> <done file> [minutes]" >&2; exit 2; }
 [ $# -ge 2 ] && [ $# -le 3 ] || usage
@@ -32,7 +34,7 @@ while :; do
 	fi
 	if ((SECONDS - start >= minutes * 60)); then
 		echo "rig-desktop-wait.sh: no $done_file after $minutes min" >&2
-		exit 124
+		exit 69
 	fi
 	sleep "$every"
 done
