@@ -249,8 +249,10 @@ class Lock:
 
 def run_ending_beside(monkeypatch, marks_itself):
 	"""The last line of a run whose last look sees pid 500 start, a python.exe it can't tell: one that marks
-	itself 3 looks later (a rig.py over ssh), or never does; and its log."""
-	monkeypatch.setattr(rig, "MARK_WAIT", 0.5)
+	itself 3 looks later (a rig.py over ssh), or never does; and its log. Those 3 looks come about 0.4 s after
+	it starts here (a 0.2 s sleep, then 0.05 s apart), more on a loaded machine: on GitHub's 3-core macOS runner
+	they once came after the 0.5 s this test used to wait, and the rig.py was counted. So it waits 2 s"""
+	monkeypatch.setattr(rig, "MARK_WAIT", 2.0)
 	monkeypatch.setattr(rig, "NVSMI", None)
 	state = {"looks": 0, "start": None}
 	def scan(own=()):
