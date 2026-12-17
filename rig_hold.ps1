@@ -111,6 +111,35 @@ function LockState($text) {
 	foreach ($p in $pids) { if (Running $p[0] $p[1]) { return 'held' } }
 	return 'stale'
 }
+# Create gpu.lock holding $line, whole, only if there is none, as rig.py's create_line does: the line goes to a new
+# file first (gpu.lock.<pid>.tmp), which is then moved to gpu.lock, a move that fails if gpu.lock exists. A reader
+# that doesn't take the guard finds no gpu.lock or the whole line, never an empty file (as it could when this created
+# gpu.lock and then wrote the line into it), and a line written this moment without the guard (by hand) is never
+# written over. $true if created, $false if gpu.lock exists. A move refused for another reason (another
+# process has the new file open, or gpu.lock's old name is still being deleted) is tried again every 50 ms for 2 s,
+# as rig.py's retry does; then the line is written the old way (CreateNew, then the line), rather than the hold failing
+function CreateLine([string]$path, [string]$line) {
+	$bytes = [Text.UTF8Encoding]::new($false).GetBytes("$line`n")
+	$tmp = "$path.$PID.tmp"
+	try {
+		try {
+			# a file of this name left by a window that was killed is removed, never opened, as rig.py's line_file does
+			Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+			$f = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+			try { $f.Write($bytes, 0, $bytes.Length) } finally { $f.Close() }
+			foreach ($i in 1..40) {
+				try { [IO.File]::Move($tmp, $path); return $true }
+				catch [IO.IOException], [UnauthorizedAccessException] {
+					if ([IO.File]::Exists($path)) { return $false }
+				}
+				Start-Sleep -Milliseconds 50
+			}
+		} catch [IO.IOException], [UnauthorizedAccessException] { }  # the new file couldn't be written
+		try { $f = [IO.File]::Open($path, 'CreateNew', 'Write', 'Read') } catch [IO.IOException] { return $false }
+		try { $f.Write($bytes, 0, $bytes.Length) } finally { $f.Close() }
+		return $true
+	} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
 function TryTake {
 	$script:took = $false
 	$script:busy = $null
@@ -127,15 +156,9 @@ function TryTake {
 		$note = if ($Why) { "held at the screen with rig_hold.ps1: $Why" } else { 'held at the screen with rig_hold.ps1' }
 		$line = '{0} {1} since {2} rigpid={3} rigstart={4} ({5}; it ends when that window closes)' -f $Owner, $Tag,
 			$since.ToString('yyyy-MM-dd HH:mm:ss'), $PID, $MyStart, $note
-		try {
-			$lf = [IO.File]::Open($LockPath, 'CreateNew', 'Write', 'Read')
-		} catch [IO.IOException] {
+		if (-not (CreateLine $LockPath $line)) {
 			$script:busy = (ReadLock); return  # written this moment by something without the guard
 		}
-		try {
-			$b = [Text.UTF8Encoding]::new($false).GetBytes("$line`n")
-			$lf.Write($b, 0, $b.Length)
-		} finally { $lf.Close() }
 		$script:Line = $line
 		$script:Since = $since
 		$script:took = $true

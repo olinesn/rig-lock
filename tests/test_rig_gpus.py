@@ -581,8 +581,8 @@ def test_rig_hold_ps1_writes_its_line_when_the_move_is_refused(root):
 
 @runs
 def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over(root, monkeypatch):
-	# rig_hold.ps1 (and a line written by hand) create gpu.lock without the guard: if one appears between rig.py's
-	# look and its write, rig.py's write must fail, not replace it
+	# A line written by hand creates gpu.lock without the guard: if one appears between rig.py's look and its write,
+	# rig.py's write must fail, not replace it
 	def appears(name, line):
 		def ahead(self):
 			(root / name).write_text(line + "\n")
