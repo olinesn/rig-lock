@@ -8,6 +8,7 @@ How a new commit of the lock goes onto every machine that runs it, from files co
 | `install.ps1 <commit> <owner>` | Windows | the same; the rig is held while `gpu.lock` exists |
 | `check.sh <commit> [--hours ...]` | Linux, macOS | inside the machine's test hours and with the rig free: `rig.py install --check` (the installed lock is this folder's), the same for `rig-desktop-wait.sh` (byte for byte, and executable; exit 3 if not), then a 4 s job with `rig.py run --no-wait`, and its log's verdict |
 | `check.ps1 <commit> [-Hours ...]` | Windows | the same |
+| `push.sh <commit> <host>...` | the Mac | all of the procedure below for each machine named, over ssh (and on the Mac itself), then one table of the results ([below](#all-of-it-from-the-mac-pushsh)) |
 
 Each refuses wrong arguments with exit 2, and a folder not named `rig-lock-<commit>`; `install.sh` and `check.sh` also refuse a folder without `rig-desktop-wait.sh`. The checks exit 75 and print `PENDING: <why>` when they run nothing: outside the test hours, or the rig busy. `RIG_ROOT` and `RIG_PYTHON` are as for `rig.py` (on Linux and macOS `RIG_PYTHON` defaults to `/usr/bin/python3`; on Windows it must be set, in the process or as a user environment variable). `tests/test_fleet_install.py` tests them.
 
@@ -43,3 +44,21 @@ By kind. Fill in each machine's test hours: `any` where tests may start whenever
 **An open campy panel keeps a Windows check pending, even inside the test hours.** On Windows every `python.exe` counts as a GPU user, and the session panel (`python.exe -m campy.session panel`) stays open between recordings, so `check.ps1` says `PENDING: the rig was busy` until it closes. Before planning a check for later, look at the machine's `python.exe` processes (`Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Select ProcessId, CommandLine`): a panel open now will likely still be open then. With the owner's OK for that check, and once you've confirmed the panel isn't recording, `$env:RIG_ALLOW = 'gpu'` before running `check.ps1` lets its 4-second job run beside the panel. A scheduled check never does this on its own. On 16 December one experiment PC's check ran this way, `RIG_CLEAN`.
 
 Run none of this while someone else's test holds the rig: the scripts refuse, and on Windows any extra `python.exe` would count against that test.
+
+## All of it from the Mac: `push.sh`
+
+`push.sh <commit> <host>...` does steps 1 to 4 for each machine named, over ssh, one after another, from a checkout on the Mac, and on the Mac itself. It was written after the 16 December rollout of eec2e9b by hand, which took about 90 steps.
+
+```
+scripts/fleet-install/push.sh --owner "<you>" <commit> <host> <host> ...
+```
+
+- **The machines** come from a file kept out of this repository, so host names stay out of it: `~/.config/rig-lock/machines` (or `RIG_FLEET`, or `--machines FILE`), one line per machine: `<ssh host> <linux|windows|local> <test hours> <make and model>`, for example `lab-evo linux any GMKtec EVO-X2`. `local` is the Mac itself, the machine `push.sh` runs on: the Linux steps, without ssh (its first word is only the name to give on the command line, for example `mac local any Mac`). Don't run `push.sh` inside a rig run of the Mac: its install would find the rig held. The test hours are the ones in the table above (`any`, or `HH:MM-HH:MM[,...]`). The make and model is what the table at the end shows.
+- **Step 1**: it runs `git fetch origin`, then builds `rig-lock-<commit>` from git, with the lock's files from `<commit>` (as that commit's `rig.py` lists them) and the install and check scripts from `origin/main` (`--scripts REF` for another), plus `rig-desktop-wait.sh` for Linux and macOS. It copies the folder to the machine's home folder as `tar` over ssh, not `scp`, which dropped copies on the lab network. Every file's sha256 is then compared with what was sent, and a copy that didn't arrive whole is sent again (`--tries`, default 3).
+- **Steps 2 and 3**: `install.sh` and `check.sh` in bash; on Windows, `install.ps1` and `check.ps1` through `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand`, each step inside `try { … } catch { "ERROR: " + $_ }`, so an error is printed and not lost in CLIXML. A Windows machine's OpenSSH default shell must be `cmd` (Windows' default), which hands the copy to `tar.exe`.
+- **A rig held or busy** (exit 75 from the install or the check) is tried again every `RIG_PUSH_POLL` seconds (default 120) for up to `--wait` minutes (default 60). After that the machine is **PENDING**. So is a machine outside its test hours, at once, and a Windows machine whose rig is busy because a campy session panel is open (the paragraph above): `push.sh` looks at its `python.exe` processes once, and doesn't wait for a panel that will likely stay open. A pending machine keeps its folder; `push.sh` prints the check to run on it inside its hours (by hand or as a scheduled task) and the command that deletes the folder afterwards, or run `push.sh` for it again then. `push.sh` never uses `rig.py allow` or `RIG_ALLOW`: a test outside a machine's hours, or beside an open panel, needs the owner's OK each time.
+- **Step 4**: the folder is deleted once the check has run (`--keep` keeps it). It is kept after a pending or failed check, or a failed install.
+- **At the end** it prints one table: machine (make and model), old → new version (from `RIG_INSTALLED`), the check's verdict (`RIG_CLEAN`, `RIG_CONTAMINATED`, `PENDING: …`, `FAILED: …`, `not installed: …`), and whether the folder was kept or removed. It exits 0 when every machine is checked, 75 when some are pending and none failed, and 1 when any failed.
+- `--dry-run` builds the folders and says what it would do on each machine, without ssh.
+
+`tests/test_fleet_push.py` tests `push.sh` against a stand-in ssh, which plays Linux hosts in bash and Windows hosts in `pwsh`.
