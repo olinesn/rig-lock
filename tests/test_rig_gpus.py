@@ -453,10 +453,136 @@ def test_a_reader_without_the_guard_never_finds_a_lock_file_empty_or_half_writte
 	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
 
 
+# PowerShell as the lab's Windows machines run rig_hold.ps1 (Windows PowerShell), and pwsh elsewhere
+PWSH = shutil.which("powershell") if WINDOWS else shutil.which("pwsh")
+needs_pwsh = pytest.mark.skipif(not PWSH, reason="needs PowerShell (powershell on Windows, pwsh elsewhere)")
+
+# rig_hold.ps1's own functions, taken from the script as it is ($Functions: each one's text, by name), without
+# running the script, and the variables they use, as the script sets them; then a test's own lines (HOLD_*).
+# macOS's .NET can't lock part of a file, so there Guarded runs its body without the guard: nothing else takes the
+# guard in these tests
+HOLD_FUNCTIONS = r"""
+param([string]$Script, [string]$Root, [int]$Rounds)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$Functions = @{}
+foreach ($f in $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+	$Functions[$f.Name] = $f.Extent.Text
+	. ([scriptblock]::Create($f.Extent.Text))
+}
+$Owner = 'tester'; $Tag = 'training'; $Why = ''
+$LockPath = Join-Path $Root 'gpu.lock'
+$MyStart = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
+$Line = $null
+try {
+	$g = [IO.File]::Open("$LockPath.guard", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+	try { $g.Lock(0, 1); $g.Unlock(0, 1) } finally { $g.Close() }
+} catch [PlatformNotSupportedException] {
+	function Guarded([scriptblock]$body) { & $body }
+}
+"""
+
+# The claim (TryTake: how a hold takes gpu.lock when it starts, and takes it back), <rounds> times: after each, it
+# checks the line, keeps gpu.lock 1 ms, deletes it, and claims again; at the end it prints how many it claimed
+HOLD_CLAIMS = r"""
+foreach ($i in 1..$Rounds) {
+	TryTake
+	if (-not $took) { throw "claim ${i}: not taken: $busy" }
+	$text = [IO.File]::ReadAllText($LockPath)
+	if ($text -cne "$Line`n") { throw "claim ${i}: gpu.lock says '$text', not '$Line'" }
+	Start-Sleep -Milliseconds 1
+	foreach ($j in 1..40) { try { [IO.File]::Delete($LockPath); break } catch { Start-Sleep -Milliseconds 50 } }
+	$Line = $null
+}
+"claims=$Rounds"
+"""
+
+# A line written by hand appears between the claim's look (ReadLock, which finds no gpu.lock) and its write
+HOLD_APPEARS = r"""
+$look = ${function:ReadLock}
+$looks = 0
+function ReadLock {
+	$script:looks++
+	if ($script:looks -eq 1) { [IO.File]::WriteAllText($LockPath, "dave screen since 06:00`n"); return $null }
+	& $look
+}
+TryTake
+"took=$took busy=$busy"
+"""
+
+# Every move of the new file to gpu.lock refused, as when another process has the new file open: the line must still
+# be written, and an existing gpu.lock still not written over
+HOLD_REFUSED = r"""
+$move = '[IO.File]::Move($tmp, $path)'
+if (-not $Functions['CreateLine'] -or -not $Functions['CreateLine'].Contains($move)) { throw "no $move in CreateLine to refuse" }
+function RefusedMove { throw [UnauthorizedAccessException]::new('refused, as by another process') }
+. ([scriptblock]::Create($Functions['CreateLine'].Replace($move, 'RefusedMove')))
+$t0 = Get-Date
+$created = CreateLine $LockPath 'tester training since 06:00 rigpid=1 rigstart=1'
+"created=$created seconds=$([int]((Get-Date) - $t0).TotalSeconds)"
+$again = CreateLine $LockPath 'carol bench since 07:00 rigpid=2 rigstart=2'
+"again=$again"
+"""
+
+
+def hold(root, lines, rounds=0):
+	"""Run lines after HOLD_FUNCTIONS in PowerShell, on this checkout's rig_hold.ps1 and root's gpu.lock."""
+	harness = root / "hold-functions.ps1"
+	harness.write_text(HOLD_FUNCTIONS + lines)
+	return subprocess.run([PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness),
+		"-Script", os.path.join(LOCK_DIR, "rig_hold.ps1"), "-Root", str(root), "-Rounds", str(rounds)],
+		capture_output=True, text=True, timeout=300)
+
+
+@needs_pwsh
+def test_rig_hold_ps1_never_leaves_gpu_lock_empty_while_it_claims_it(root):
+	# rig_hold.ps1 created gpu.lock with CreateNew and then wrote its line into the open file, so a reader that doesn't
+	# take the guard (rig.py status, rig_guard.ps1 looking for its job=, rig_desktop.ps1) could find gpu.lock empty,
+	# which reads as written by hand, as rig.py's own writes could before rig-lock#20. Its claim (also how a hold takes
+	# the lock back) must leave no gpu.lock or the whole line, and no .tmp behind
+	rounds = 300
+	ready, stop = root / "reader-ready", root / "reader-stop"
+	reader = subprocess.Popen([sys.executable, "-c", READER, LOCK_DIR, str(ready), str(stop), str(root / "gpu.lock")],
+		stdout=subprocess.PIPE, text=True)
+	until(ready.exists, what="the reader")
+	try:
+		r = hold(root, HOLD_CLAIMS, rounds)
+	finally:
+		stop.write_text("")
+	seen = json.loads(reader.communicate(timeout=60)[0])
+	print("claims %d, reader %s" % (rounds, json.dumps(seen)))
+	assert r.returncode == 0 and "claims=%d" % rounds in r.stdout, r.stdout + r.stderr
+	assert seen["reads"] >= rounds // 10 and seen["empty"] == 0 and not seen["partial"] and not seen["unreadable"], seen
+	assert seen["read_text_empty"] == 0, seen
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+@needs_pwsh
+def test_rig_hold_ps1_never_writes_over_a_line_that_appears_while_it_claims_gpu_lock(root):
+	# What keeps a hold from writing over a line written by hand (or by anything else without the guard) between its
+	# look and its write: CreateNew before, a move that fails if gpu.lock exists now. The hold waits instead
+	r = hold(root, HOLD_APPEARS)
+	assert r.returncode == 0 and "took=False busy=dave screen since 06:00" in r.stdout, r.stdout + r.stderr
+	assert (root / "gpu.lock").read_text() == "dave screen since 06:00\n"
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
+@needs_pwsh
+def test_rig_hold_ps1_writes_its_line_when_the_move_is_refused(root):
+	# On Windows another process with the new file open (a virus scanner, say) refuses the move: after 2 s of tries
+	# the line is written as before (CreateNew, then the line), so the hold doesn't fail; still never over a line
+	r = hold(root, HOLD_REFUSED)
+	assert r.returncode == 0 and "again=False" in r.stdout, r.stdout + r.stderr
+	m = re.search(r"created=True seconds=(\d+)", r.stdout)
+	assert m and int(m.group(1)) >= 2, r.stdout  # 40 tries, 50 ms apart
+	assert (root / "gpu.lock").read_text() == "tester training since 06:00 rigpid=1 rigstart=1\n"
+	assert not [n for n in os.listdir(root) if n.endswith(".tmp")], os.listdir(root)
+
+
 @runs
 def test_a_lock_line_written_this_moment_without_the_guard_is_never_written_over(root, monkeypatch):
-	# rig_hold.ps1 (and a line written by hand) create gpu.lock without the guard: if one appears between rig.py's
-	# look and its write, rig.py's write must fail, not replace it
+	# A line written by hand creates gpu.lock without the guard: if one appears between rig.py's look and its write,
+	# rig.py's write must fail, not replace it
 	def appears(name, line):
 		def ahead(self):
 			(root / name).write_text(line + "\n")

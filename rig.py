@@ -2233,10 +2233,11 @@ SHARED = "per-gpu"  # the first word of gpu.lock's line while runs hold single G
 QUEUE = "rig-queue"  # one ticket per waiting rig.py (or rig_hold.ps1): '<time ns since 1970, 20 digits>-<pid>'
 
 def read_text(path):
-	"""A lock file's line; None if there is no file, '' if it is empty (rig_hold.ps1 writes its line once it has
-	created the file; rig.py's are whole at once) or can't be read. On Windows a file that another process is
-	replacing or deleting refuses to open for that moment (PermissionError): it is read again 10 ms later, for up
-	to 0.2 s, as rig_hold.ps1, rig_desktop.ps1 and rig_guard.ps1 read it again."""
+	"""A lock file's line; None if there is no file, '' if it is empty (written so by hand, or by an older
+	rig_hold.ps1, which wrote its line once it had created the file; rig.py's and rig_hold.ps1's are whole at once)
+	or can't be read. On Windows a file that another process is replacing or deleting refuses to open for that
+	moment (PermissionError): it is read again 10 ms later, for up to 0.2 s, as rig_hold.ps1, rig_desktop.ps1 and
+	rig_guard.ps1 read it again."""
 	for i in range(20):
 		try:
 			with open(path, encoding="utf-8", errors="replace") as f:
@@ -2287,10 +2288,10 @@ def write_line(path, line):
 
 def create_line(path, line):
 	"""Create path holding line, whole, only if it is absent (as O_EXCL would, without the moment an O_EXCL file
-	is empty): True if created, False if path exists. Something without the guard (rig_hold.ps1, a line written by
-	hand) may create it at the same moment; its line is never written over. POSIX: a hard link, which fails if path
-	exists. Windows: a rename, which fails there if path exists, and leaves no second name of the file, which a
-	reader's open handle would keep rig.py from removing."""
+	is empty): True if created, False if path exists. Something without the guard (a line written by hand) may
+	create it at the same moment; its line is never written over. POSIX: a hard link, which fails if path exists.
+	Windows: a rename, which fails there if path exists, and leaves no second name of the file, which a reader's
+	open handle would keep rig.py from removing. rig_hold.ps1's CreateLine does the same with a .NET File.Move."""
 	tmp = line_file(path, line)
 	try:
 		if WINDOWS:
@@ -2441,7 +2442,7 @@ def ticket_text(f):
 
 class FileLock:
 	"""Windows (or RIG_LOCK=file): ROOT/gpu.lock, created only if it is absent (create_line; rig_hold.ps1's
-	CreateNew), and written whole at once (create_line, write_line), so a reader never finds it empty; one line
+	CreateLine), and written whole at once (create_line, write_line), so a reader never finds it empty; one line
 	long: '<owner> <tag> since <date time> rigpid=<pid> rigstart=<t> [job=<job> pid=<pid> pidstart=<t>]'.
 	It counts as free once both pids have ended, so a crash leaves nothing to clean up. A line
 	without rigpid was written by hand, and holds the rig until its writer deletes it (or break).
