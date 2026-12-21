@@ -269,10 +269,12 @@ EPHYS_NAMES = [s.strip().lower() for s in os.environ.get("RIG_EPHYS_NAMES", "spi
 # the EVO-X2 (GNOME on Wayland) it did so partway through a run, and the next run waited until it was
 # stopped. Its comm, "xdg-desktop-por", is also that of the other portals (xdg-desktop-portal itself and
 # -gtk). Ubuntu's GNOME on a Jetson (an X11 session) adds two more that draw with the GPU: GNOME Software's
-# background service, and the first-login wizard (comm "gnome-initial-s")
+# background service, and the first-login wizard (comm "gnome-initial-s"). Raspberry Pi OS draws its desktop with
+# labwc (wayfire before it): on the lab's Raspberry Pi 3B (Debian 13) labwc keeps the GPU's render node open for the
+# whole session, which made every run wait for it as an encoder user that never goes away (21 December 2026)
 DESKTOP = {"gnome-shell", "Xwayland", "Xorg", "Xvnc", "mutter", "kwin_wayland", "kwin_x11", "plasmashell",
 	"sway", "weston", "Hyprland", "xfwm4", "TeamViewer", "gsd-xsettings", "mutter-x11-frames"[:15],
-	"xdg-desktop-portal-gnome"[:15], "gnome-software", "gnome-initial-setup"[:15]}
+	"xdg-desktop-portal-gnome"[:15], "gnome-software", "gnome-initial-setup"[:15], "labwc", "wayfire"}
 FLIR_VENDOR = "1e10"
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no console flashing up for nvidia-smi
@@ -830,8 +832,16 @@ def cpu_clock(root=None):
 		policies = sorted(n for n in os.listdir(base) if re.match(r"policy\d+$", n))
 	except OSError:
 		return None
+	# A boost file reading 0 is boost off only where there is a boost clock to reach. cpufreq-dt (ARM boards) has a
+	# boost file whatever the CPU, and lists its boost clocks in scaling_boost_frequencies: a Raspberry Pi 3B lists
+	# none (its top clock, 1.2 GHz, is cpuinfo_max_freq) and reads boost 0 always. amd-pstate and acpi-cpufreq have no
+	# such list, so their 0 is boost off
+	def no_boost(p):
+		text = read(base, p, "scaling_boost_frequencies")
+		return text is not None and not text.split()
 	off = []
-	if read(base, "boost") == "0" or any(read(base, p, "boost") == "0" for p in policies):
+	if (read(base, "boost") == "0" and not (policies and all(no_boost(p) for p in policies))) \
+			or any(read(base, p, "boost") == "0" and not no_boost(p) for p in policies):
 		off.append("boost off")
 	if read(root, "intel_pstate", "no_turbo") == "1":
 		off.append("turbo off")
