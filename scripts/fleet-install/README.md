@@ -4,7 +4,7 @@ How a new commit of the lock goes onto every machine that runs it, from files co
 
 | Script | Where | What it does |
 |---|---|---|
-| `install.sh <commit> <owner>` | Linux, macOS | refuses while the rig is held or another `rig.py run`, `hold` or `install` runs or waits (exit 75, checked without starting Python), then `rig.py install --commit <commit> --owner <owner>` from its own folder; once that has installed the lock, or found it installed, puts `rig-desktop-wait.sh` (the waiter for `rig_desktop.ps1`'s runs) beside it in the lock's folder, `~/sleap-bench/rig-desktop-wait.sh`. The waiter isn't one of the lock's eight files, so the lock's version doesn't change with it |
+| `install.sh <commit> <owner>` | Linux, macOS | refuses while the rig is held or another `rig.py run`, `hold` or `install` runs or waits (exit 75, checked without starting Python), then `rig.py install --commit <commit> --owner <owner>` from its own folder; once that has installed the lock, or found it installed, puts `rig-desktop-wait.sh` (the waiter for `rig_desktop.ps1`'s runs) beside it in the lock's folder, `~/sleap-bench/rig-desktop-wait.sh`. The waiter isn't one of the lock's eight files, so the lock's version doesn't change with it. Where the lock's folder has no `rig.sh` (a machine new to the lock), it then writes one, which runs that `rig.py` with the same Python after `rig_env.sh` beside it, if there is one; a `rig.sh` that is there is the machine's own and is left as it is |
 | `install.ps1 <commit> <owner>` | Windows | the same; the rig is held while `gpu.lock` exists |
 | `check.sh <commit> [--hours ...]` | Linux, macOS | inside the machine's test hours and with the rig free: `rig.py install --check` (the installed lock is this folder's), the same for `rig-desktop-wait.sh` (byte for byte, and executable; exit 3 if not), then a 4 s job with `rig.py run --no-wait`, and its log's verdict |
 | `check.ps1 <commit> [-Hours ...]` | Windows | the same |
@@ -44,6 +44,14 @@ By kind. Fill in each machine's test hours: `any` where tests may start whenever
 **An open campy panel keeps a Windows check pending, even inside the test hours.** On Windows every `python.exe` counts as a GPU user, and the session panel (`python.exe -m campy.session panel`) stays open between recordings, so `check.ps1` says `PENDING: the rig was busy` until it closes. Before planning a check for later, look at the machine's `python.exe` processes (`Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Select ProcessId, CommandLine`): a panel open now will likely still be open then. With the owner's OK for that check, and once you've confirmed the panel isn't recording, `$env:RIG_ALLOW = 'gpu'` before running `check.ps1` lets its 4-second job run beside the panel. A scheduled check never does this on its own. On 16 December one experiment PC's check ran this way, `RIG_CLEAN`.
 
 Run none of this while someone else's test holds the rig: the scripts refuse, and on Windows any extra `python.exe` would count against that test.
+
+## A machine new to the lock
+
+The same procedure, or `push.sh` once the machine has a line in its machines file (below). Three things differ:
+
+- **Read the machine first** (no lock needed for these): its OS, its `/usr/bin/python3` (the lock runs under it on Linux and macOS), and whether `flock` and `pgrep` are there.
+- **`install.sh` writes its `rig.sh`**, since there is none yet. Settings of the machine's own go in `rig_env.sh` beside it, which `rig.sh` reads first: device paths `rig.py` doesn't know (`RIG_EXTRA`, as on the Jetson), or busy limits of its own (`RIG_CPU`, `RIG_IO`; on 21 December 2026 a Raspberry Pi 3B got 1 core and 10 MB/s, since its SD card can't reach the default 50 MB/s and 2 cores is half of it). A script that locks itself with `rig_guard.sh` doesn't go through `rig.sh`, so it sources `rig_env.sh` first.
+- **Run `rig.sh status` right after the install, before the check.** Something that holds a device for good shows there in seconds, where the check (or `push.sh`, which waits up to `--wait` minutes) only says the rig is busy. On 21 December 2026 the Raspberry Pi 3B's desktop (labwc) held the GPU's render node, and `push.sh` waited 10 minutes for it to let go; it never would have, until `rig.py` learned that labwc is a desktop (#26). A program that is always there and isn't a test belongs in `rig.py`'s lists (`DESKTOP`), or in the machine's `background.json` for load, not in `RIG_ALLOW` for every run.
 
 ## All of it from the Mac: `push.sh`
 
