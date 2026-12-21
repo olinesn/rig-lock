@@ -234,9 +234,10 @@ def test_install_sh_writes_rig_sh_where_there_is_none(tmp_path):
 def test_install_sh_leaves_a_machine_s_own_rig_sh(tmp_path):
 	d = folder(tmp_path)
 	own = b"#!/bin/bash\n# the Jetson's: its device paths\n. ~/sleap-bench/rig_env.sh\nexec /usr/bin/python3 ~/sleap-bench/rig.py \"$@\"\n"
+	e = stand_ins(tmp_path, 0)  # makes the lock's folder
 	rig_sh = tmp_path / "root" / "rig.sh"
 	rig_sh.write_bytes(own)
-	r = sh(d / "install.sh", COMMIT, "me", env=stand_ins(tmp_path, 0))
+	r = sh(d / "install.sh", COMMIT, "me", env=e)
 	assert r.returncode == 0, r.stdout + r.stderr
 	assert rig_sh.read_bytes() == own and "rig.sh written" not in r.stdout
 
