@@ -216,6 +216,29 @@ def test_a_logged_in_gnome_desktops_helpers_are_desktop_not_device_users(rig, tm
 			h.wait()
 
 
+@linux
+def test_a_raspberry_pi_s_desktop_is_desktop_not_a_device_user(rig, tmp_path):
+	# Raspberry Pi OS draws its desktop with labwc (wayfire before it), which keeps the GPU's render node open for the
+	# whole session: on the lab's Pi 3B every run waited for "1284 encoder /usr/bin/labwc -m" (21 December 2026).
+	# Stand-ins named like them hold the fake GPU open, and run neither waits nor is contaminated
+	helpers = []
+	with open(rig.gpu) as dev:
+		for name in ("labwc", "wayfire"):
+			exe = tmp_path / name
+			shutil.copy(shutil.which("sleep"), str(exe))
+			helpers.append(subprocess.Popen([str(exe), "30"], stdin=dev))
+	try:
+		r = rig("run", "tester", "pi", "--", "sleep", "1", env={"RIG_NOWAIT": "1"})
+		log = rig.log("pi")
+		assert r.returncode == 0 and "in use outside" not in r.stdout, r.stdout
+		assert last(log).startswith("RIG_CLEAN (desktop on the GPU:"), log
+		assert "labwc (" in last(log) and "wayfire (" in last(log), log
+	finally:
+		for h in helpers:
+			h.kill()
+			h.wait()
+
+
 # rig.py, slowed down between starting the job and going on: as when the machine is busy and
 # rig.py gets its next time slice only after the job has run its first lines
 SLOW_START = """import sys, time

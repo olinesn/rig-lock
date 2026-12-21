@@ -2,7 +2,7 @@
 noted on a run's last line. A fake /sys/devices/system/cpu stands in for the real one (RIG_CPU_SYSFS), so these
 run on any OS; the whole run needs Linux or macOS, like the other whole runs."""
 
-import os, subprocess, sys
+import os, shutil, subprocess, sys
 
 import pytest
 
@@ -72,6 +72,34 @@ def test_a_jetson_has_no_boost_file(tmp_path):
 	# a lower power mode lowers scaling_max_freq: a top clock lowered, noted
 	low = rig.cpu_clock(sysfs(tmp_path / "low", scaling=1728000, cpuinfo=2201600))
 	assert rig.cpu_capped(low) and rig.cpu_text(low) == "CPU top clock lowered: top clock 1.73 of 2.20 GHz"
+
+
+# The lab's Raspberry Pi 3B (Debian 13, cpufreq-dt) as its cpufreq folder read on 21 December 2026, copied file by file
+PI3B = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "pi3b-cpu")
+
+
+def test_a_raspberry_pi_3b_reads_boost_0_but_has_no_boost_to_turn_on():
+	# cpufreq-dt has a boost file on any board; the 3B lists no boost clocks, so its 0 is no CPU held down
+	state = rig.cpu_clock(PI3B)
+	assert state == {"cap": 1200000, "top": 1200000, "off": []}
+	assert not rig.cpu_capped(state)
+	assert rig.cpu_text(state) == "CPU top clock 1.20 GHz"
+	assert rig.cpu_note(state, state) is None
+
+
+def test_a_cpufreq_dt_board_with_boost_clocks_and_boost_0_is_boost_off(tmp_path):
+	# the same board with a boost clock listed (as an overclocked or newer board would): its 0 is boost off
+	root = tmp_path / "cpu"
+	shutil.copytree(PI3B, str(root))
+	(root / "cpufreq" / "policy0" / "scaling_boost_frequencies").write_text("1400000 \n")
+	assert rig.cpu_clock(str(root))["off"] == ["boost off"]
+	# and only the policy's file at 0 is enough, the global one at 1
+	(root / "cpufreq" / "boost").write_text("1\n")
+	assert rig.cpu_clock(str(root))["off"] == ["boost off"]
+	# a global 0 with boost clocks listed but the policy's own at 1: still off, as before
+	(root / "cpufreq" / "boost").write_text("0\n")
+	(root / "cpufreq" / "policy0" / "boost").write_text("1\n")
+	assert rig.cpu_clock(str(root))["off"] == ["boost off"]
 
 
 def test_a_few_khz_below_the_top_is_not_capped(tmp_path):
