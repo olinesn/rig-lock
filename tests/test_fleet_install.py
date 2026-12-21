@@ -206,6 +206,42 @@ def test_install_sh_refuses_a_folder_without_the_waiter(tmp_path):
 	assert not (tmp_path / "calls.txt").exists() and not os.listdir(str(tmp_path / "root"))
 
 
+# rig.sh: install.sh writes one in a lock's folder that has none (a machine new to the lock; until 21 December 2026
+# each one's was written by hand), and leaves a machine's own as it is
+
+@needs_bash
+def test_install_sh_writes_rig_sh_where_there_is_none(tmp_path):
+	d = folder(tmp_path)
+	e = stand_ins(tmp_path, 0)
+	r = sh(d / "install.sh", COMMIT, "me", env=e)
+	assert r.returncode == 0, r.stdout + r.stderr
+	rig_sh = tmp_path / "root" / "rig.sh"
+	assert "rig.sh written: %s (there was none)" % rig_sh in r.stdout
+	assert os.access(str(rig_sh), os.X_OK) and not (tmp_path / "root" / "rig.sh.new").exists()
+	# it runs the lock's rig.py with install.sh's Python, after the machine's rig_env.sh
+	(tmp_path / "root" / "rig_env.sh").write_text('echo "rig_env.sh read" >> "$RIG_TEST_CALLS"\n')
+	run = subprocess.run([BASH, str(rig_sh), "status", "--x y"], env=e, capture_output=True, text=True, timeout=60)
+	assert run.returncode == 0, run.stdout + run.stderr
+	calls = (tmp_path / "calls.txt").read_text().splitlines()
+	assert calls[-2:] == ["rig_env.sh read", "%s status --x y" % (tmp_path / "root" / "rig.py")], calls
+	# without a rig_env.sh it runs just the same
+	(tmp_path / "root" / "rig_env.sh").unlink()
+	run = subprocess.run([BASH, str(rig_sh), "status"], env=e, capture_output=True, text=True, timeout=60)
+	assert run.returncode == 0 and (tmp_path / "calls.txt").read_text().splitlines()[-1].endswith("rig.py status")
+
+
+@needs_bash
+def test_install_sh_leaves_a_machine_s_own_rig_sh(tmp_path):
+	d = folder(tmp_path)
+	own = b"#!/bin/bash\n# the Jetson's: its device paths\n. ~/sleap-bench/rig_env.sh\nexec /usr/bin/python3 ~/sleap-bench/rig.py \"$@\"\n"
+	e = stand_ins(tmp_path, 0)  # makes the lock's folder
+	rig_sh = tmp_path / "root" / "rig.sh"
+	rig_sh.write_bytes(own)
+	r = sh(d / "install.sh", COMMIT, "me", env=e)
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert rig_sh.read_bytes() == own and "rig.sh written" not in r.stdout
+
+
 # check.sh compares the lock's folder's waiter with this folder's: rig.py install --check can't see it (it is outside
 # the lock's version), and a direct rig.py install since install.sh leaves an older one, or none
 
@@ -270,6 +306,11 @@ def test_install_then_check_in_hours(tmp_path):
 	assert "version: %s" % riglib.version(LOCK_DIR) in (tmp_path / "root" / "RIG_INSTALLED").read_text()
 	if not WINDOWS:
 		assert (tmp_path / "root" / "rig-desktop-wait.sh").read_bytes() == open(WAITER, "rb").read()
+		# the rig.sh it wrote runs the installed rig.py: its status names the version just installed
+		s = subprocess.run([BASH, str(tmp_path / "root" / "rig.sh"), "status"], env=e, capture_output=True, text=True,
+			timeout=120)
+		assert s.returncode == 0 and "rig.py %s in %s" % (riglib.version(LOCK_DIR), tmp_path / "root") in s.stdout, \
+			s.stdout + s.stderr
 	hours = "-Hours" if WINDOWS else "--hours"
 	r = run(d / ("check" + ext), COMMIT, hours, "00:00-23:59", env=dict(e, RIG_CHECK_NOW="12:00"))
 	assert r.returncode == 0, r.stdout + r.stderr
