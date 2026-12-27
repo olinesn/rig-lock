@@ -9,6 +9,17 @@ benchmarks, builds and inference run at the same time spoil each other's timings
 (MODE "deny") and tells the session how to run it under the lock, or how to say it may run outside it:
 `# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
 
+It also holds a large transfer onto a lab machine, which loads the disk however little CPU it uses, so the marker does
+not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf, ollama
+or gh release pull, an scp or rsync from another machine; from this Mac, an scp, rsync or `ssh ... < file` of 100 MB or
+more. It passes behind a check of that machine's rig in the same command that stops it when the rig is held
+(`ssh <host> '~/sleap-bench/rig.sh status' | grep '^rig free' && ...`; || exit, if, until and while work too), inside a
+rig job there (not this Mac's), or capped (curl --limit-rate 20M, --max-filesize 90M). The hook reads only the command and
+never contacts a machine. When it can't tell a size: a download is held unless its URL or file name is of a small kind
+(a page, .json, a script, a key, SHA256SUMS); a file on this Mac it can't read is let through. Not seen: pip, apt, conda
+and git clone, docker build and run, a transfer whose text is in a shell variable, tar or cat piped into ssh, a script on
+the machine with no copy here.
+
 The marker does not excuse a LUC3D test: every LUC3D test on this Mac goes through the lock, however small (a test
 script handed to node, bun or deno under a LUC3D checkout's tests/ or scripts/bench/, a headed run through its
 scripts/browser-lock.mjs unless that takes the rig itself, or its validate_slp_sleap_compat.py). A LUC3D
@@ -40,7 +51,8 @@ The lab machines' other names stay out of the repository this hook lives in: ~/.
 lists them, one ~/.ssh/config host name per line, with `win` after a Windows lab PC's; # starts a comment. Without
 that file only the hosts named here are judged.
 
-Without ~/sleap-bench/rig.py, or off macOS, it does nothing. It fails open: any error lets the command run.
+Without ~/sleap-bench/rig.py, or off macOS, it does nothing. It fails open: any error lets the command run (one in
+judging transfers leaves the rest of the hook working).
 Test: /usr/bin/python3 ~/.claude/hooks/rig-lock-check.py --self-test
 """
 
@@ -140,7 +152,7 @@ HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 
 def split_heredocs(command):
 	"""The command without its heredoc bodies, and the bodies: [{target: file it is written to or None, body,
-	ssh: fed to an ssh}]."""
+	ssh: fed to an ssh, piped: through a pipe}]."""
 	lines, out, docs, i = command.split("\n"), [], [], 0
 	while i < len(lines):
 		line = lines[i]
@@ -158,7 +170,8 @@ def split_heredocs(command):
 		t = (re.search(r">\s*(['\"]?)([^\s'\";&|<>]+)\1\s*$", before)
 			or re.search(r"\btee\s+(?:-a\s+)?(['\"]?)([^\s'\";&|<>]+)\1\s*$", before))
 		docs.append({"target": t.group(2) if t else None, "body": "\n".join(body),
-			"ssh": bool(re.search(r"(?:^|[\s;&|()'\"])ssh(?:\s|$)", before))})
+			"ssh": bool(re.search(r"(?:^|[\s;&|()'\"])ssh(?:\s|$)", before)),
+			"piped": bool(re.match(r"[^;&]*\|\s*(?:\S+\s+)?ssh\s", line[m.end():]))})  # cat <<EOF | ssh ...
 	return "\n".join(out), docs
 
 class Ctx:
@@ -760,7 +773,7 @@ def check_remote(cmd, ctx, hosts, wins=frozenset()):
 # it when the rig is held, or run inside a rig job there. The hook reads the command and never contacts the machine: a
 # slow or unreachable one costs nothing here, and at run time its check fails, so the transfer does not start.
 LARGE = 100e6  # bytes: below it, a disk can't stay over 50 MB/s for the two looks, 2 s apart, that spoil a run
-SLOW = 25e6  # bytes/s: a transfer capped at this (curl --limit-rate, rsync --bwlimit ...) stays well under 50 MB/s
+SLOW = 30e6  # bytes/s: a transfer capped at this or less (curl --limit-rate, rsync --bwlimit ...) stays well under 50 MB/s
 # Downloads whose size nobody states: these kinds are small; any other, or one behind a variable, may be large
 SMALL_KINDS = re.compile(r"(?i)(?:/|\.(?:html?|json|txt|md|rst|xml|ya?ml|toml|ini|cfg|conf|list|repo|rules|service|py|sh|"
 	r"ps1|bat|cmd|m?js|css|svg|png|jpe?g|ico|c|h|cpp|patch|diff|gpg|asc|key|pem|crt|sig|sha\d+|md5)|"
@@ -968,7 +981,10 @@ def downloads(prog, args, pipe, i):
 	if not saved or (rate and rate <= SLOW):
 		return None
 	urls = [re.split(r"[?#]", u)[0] for u in urls]
-	return None if urls and all(SMALL_KINDS.search(u) for u in urls) else "%s to a file" % n
+	named = out if isinstance(out, str) and on_disk(out) else redirect_of(pipe[i]) or ""
+	if SMALL_KINDS.search(named) or (urls and all(SMALL_KINDS.search(u) for u in urls)):
+		return None  # an API's answer saved as x.json, a page, a checksum list
+	return "%s to a file" % n
 
 def judge_transfers(text, ctx, win=False, gates=frozenset(), depth=0):
 	"""What a shell text run on a lab machine downloads or copies onto it that is large or may be, outside a rig job and
@@ -1098,7 +1114,7 @@ def large_transfer(command, ctx, hosts, wins=frozenset(), gates=frozenset(), dep
 						why = None if JOB.search(code) else judge_transfers(code, ctx, win)
 				if not why and not JOB.search(payload) and not re.match(r"\s*(python|node|uv\b)", payload or ""):
 					for d in docs:
-						if d["ssh"] and not JOB.search(code_of(d["body"])):
+						if (d["ssh"] or d["piped"]) and not JOB.search(code_of(d["body"])):
 							why = why or judge_transfers(code_of(d["body"]), ctx, win)
 				if why:
 					return host, "a large transfer (%s)" % why
@@ -1382,6 +1398,8 @@ CASES = [  # (command, heavy?)
 	("ssh evo-x2 'setsid -f bash -c \"curl -fsSL https://x.org/n.iso | tee n.iso | sha256sum > n.sha\"'", True),
 	("ssh evo-x2 'for f in a b; do nohup curl -fsSO https://x.org/$f.whl; done' # rig: skip", True),
 	("ssh evo-x2 'bash -s' <<'EOF'\nset -e\ncurl -fO https://x.org/a.zip\nEOF", True),
+	("cat <<'EOF' | ssh vm-oline \"powershell -NoProfile -Command -\" 2>&1 | tail\nInvoke-WebRequest https://x.org/n.zip "
+		"-OutFile \"$d\\n.zip\"\nEOF", True),
 	("ssh vm-oline 'curl.exe -s -m 600 -o C:\\x\\chrome.dll http://10.0.0.1:8765/chrome.dll'", True),
 	("ssh chronicrecord 'powershell -NoProfile -Command \"Invoke-WebRequest https://x.org/n.zip -OutFile n.zip\"'", True),
 	("ssh evo-x2 'scp -q jetson:~/x/big.tar .'", True),
@@ -1421,6 +1439,8 @@ CASES = [  # (command, heavy?)
 	("ssh evo-x2 'curl -LsSf https://astral.sh/uv/install.sh | sh'", False),
 	("ssh jetson 'curl -sL https://x.org/SpikeGLX/ -o /tmp/home.html; curl -fsSO https://x.org/$T/SHA256SUMS'", False),
 	("ssh evo-x2 'curl -fsS --limit-rate 15M -O https://x.org/a.deb; wget --limit-rate=20m https://x.org/b.deb'", False),
+	("ssh evo-x2 'curl -fsSL --limit-rate 25M https://x.org/a.iso | tee a.iso | sha256sum'", False),
+	("ssh evo-x2 'curl -s -X PUT -d \"{}\" localhost:37497/api/processors/add > ~/out/add.json'", False),
 	("ssh evo-x2 'curl -fsS --limit-rate 200M -O https://x.org/a.deb'", True),
 	("ssh evo-x2 'curl -fL --max-filesize 50M -o a.tgz https://x.org/a.tgz'", False),
 	("ssh evo-x2 'which curl wget; ls big.img; docker ps; echo docker pull x'", False),

@@ -36,8 +36,23 @@ git clone https://github.com/olinesn/rig-lock.git
 - **on the Mac:** SpikeGLX, Bonsai and anything under Wine, Open Ephys, Kilosort, keypoint-MoSeq, DAS checks, test suites (pytest, LUCID's), benchmarks, builds and model runs, outside `~/sleap-bench/rig.sh run ... -- <command>`;
 - **on a lab machine with its own lock** (EVO-X2, Jetson, vm-oline, ChronicRecord, DoublePoke, and the ones `rig-hosts.txt` lists): such a run started over `ssh`, or a runner script copied there with `scp`/`rsync`, unless the command or the script names `rig_guard`, `rig.py`, `rig.sh` or `gpu_submit`;
 - **on the Windows lab PCs** (ChronicRecord, DoublePoke, vm-oline, and the ones `rig-hosts.txt` marks `win`): any python over `ssh` outside a rig job, since their `rig.py` counts any `python.exe` as GPU use (`rig.py status`, `python --version` and PowerShell probes stay allowed).
+- **a large transfer onto a lab machine:** over `ssh`, a `curl`, `wget`, `aria2c` or `Invoke-WebRequest` to a file (or into `tar`, `tee`, `dd`), a `docker`, `hf`, `ollama` or `gh release` pull, or an `scp`/`rsync` from another machine; from the Mac, an `scp`, `rsync` or `ssh ... < file` of 100 MB or more ([below](#large-transfers)).
 
-A command that is light, or must run outside the lock, passes with `# rig: skip <why>` anywhere in it, except a LUC3D test: every LUC3D test on the Mac goes through the lock, however small, so a test script handed to `node`, `bun` or `deno` under a LUC3D checkout's `tests/` or `scripts/bench/` (browser benches), a headed run through its `scripts/browser-lock.mjs` (unless that takes the rig itself), or its `validate_slp_sleap_compat.py` is refused outside `rig.sh run` even with the marker. A LUC3D checkout is a folder whose git remote is `talmolab/luc3d` or `olinesn/luc3d`, or that has its layout (`index.html`, `pose/`, `ui/`, `tests/e2e/`), worktrees included; LUC3D's `server.py` on its own is not a test. Off macOS, or without `~/sleap-bench/rig.py`, the hook does nothing, and any error in it lets the command run. `python3 hooks/rig-lock-check.py --self-test` checks it against its cases; `tests/test_hook.py` runs that in CI.
+A command that is light, or must run outside the lock, passes with `# rig: skip <why>` anywhere in it, except a large transfer and a LUC3D test: every LUC3D test on the Mac goes through the lock, however small, so a test script handed to `node`, `bun` or `deno` under a LUC3D checkout's `tests/` or `scripts/bench/` (browser benches), a headed run through its `scripts/browser-lock.mjs` (unless that takes the rig itself), or its `validate_slp_sleap_compat.py` is refused outside `rig.sh run` even with the marker. A LUC3D checkout is a folder whose git remote is `talmolab/luc3d` or `olinesn/luc3d`, or that has its layout (`index.html`, `pose/`, `ui/`, `tests/e2e/`), worktrees included; LUC3D's `server.py` on its own is not a test. Off macOS, or without `~/sleap-bench/rig.py`, the hook does nothing, and any error in it lets the command run. `python3 hooks/rig-lock-check.py --self-test` checks it against its cases; `tests/test_hook.py` runs that in CI.
+
+### Large transfers
+
+A download loads the disk however little CPU it uses, so `# rig: skip` does not excuse one. It passes when the same command first checks that machine's rig, and stops if the rig is held:
+```
+ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free' && scp big.img evo-x2:
+ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir <folder> <session> <tag> -- curl -fO <url>'    # or inside a rig job there
+```
+`status` exits 0 whether or not the rig is held, so the `grep` is what stops it; `|| exit`, `if`, `until` and `while !` around the check work too. The Mac's own `rig.sh run` says nothing about the other machine. The hook only reads the command and never contacts a machine, so a slow or unreachable one doesn't hold up any `ssh`; the check then fails when it runs, and nothing is transferred.
+
+- **Large** is 100 MB: less than that can't keep a disk over the lock's 50 MB/s for the two looks, 2 s apart, that spoil a run.
+- **When it can't tell the size,** a download is held unless its URL or file name is of a small kind (a page, `.json`, a script, a key, `SHA256SUMS`), and a file on the Mac that it can't read is let through.
+- **A capped transfer passes:** curl `--limit-rate 20M` or `--max-filesize 90M`, wget `--limit-rate=20M`, rsync `--bwlimit=20M`, scp `-l 160000`.
+- **Not seen:** `pip`, `apt`, `conda` and `git clone`; `docker build` and `run`; a transfer whose text is in a shell variable; `tar` or `cat` piped into `ssh`; a script on the machine with no copy on the Mac.
 
 The lab machines' other names stay out of this public repository. `~/.claude/hooks/rig-hosts.txt`, beside the live hook, lists them: one `~/.ssh/config` host name per line, `win` after a Windows lab PC's, `#` for comments. Without it only the machines named above are judged; `install.sh` says so.
 ```

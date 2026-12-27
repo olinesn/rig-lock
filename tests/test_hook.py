@@ -54,7 +54,8 @@ def test_self_test_passes_every_case():
 	assert r.returncode == 0, r.stdout + r.stderr
 	m = re.search(r"^(\d+) of (\d+) cases right$", r.stdout, re.M)
 	assert m and m.group(1) == m.group(2), r.stdout
-	assert int(m.group(2)) >= 168  # 139 when it came into this repository; 29 more for LUC3D tests and the marker
+	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 69 for large transfers
+	assert int(m.group(2)) >= 239
 
 
 def make_luc3d(root):
@@ -97,6 +98,36 @@ def test_marker_does_not_excuse_a_luc3d_test_and_the_refusal_says_why(hook, monk
 	subprocess.run(["git", "init", "-q", str(other)], check=True)
 	assert decision(hook, monkeypatch, tmp_path, "node tests/test-x.mjs  # rig: skip quick", other) is None
 	assert decision(hook, monkeypatch, tmp_path, "node tests/test-x.mjs", other)["permissionDecision"] == "deny"
+
+
+# The download of 20 December 2026: curl wrote 226 MB/s to the disk beside another session's run
+DOWNLOAD = ("ssh evo-x2 'cd ~/x/img && curl -sSfO https://cloud-images.ubuntu.com/noble/current/"
+	"noble-server-cloudimg-amd64.img'  # rig: skip a download, no CPU load")
+
+
+def test_a_large_download_is_held_until_the_rig_is_checked(hook, monkeypatch, tmp_path):
+	d = decision(hook, monkeypatch, tmp_path, DOWNLOAD, tmp_path)
+	assert d["permissionDecision"] == "deny"
+	why = d["permissionDecisionReason"]
+	assert "does not excuse" in why and len(why.splitlines()) == 2
+	# what the refusal says to do passes, as it is written there, for a Linux and a Windows machine
+	check = re.search(r"`(ssh evo-x2 .*?) && <this command>`", why).group(1)
+	assert check == "ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free'"
+	assert decision(hook, monkeypatch, tmp_path, check + " && " + DOWNLOAD, tmp_path) is None
+	win = "ssh chronicrecord 'curl.exe -s -o C:\\x\\a.zip https://x.org/a.zip'"
+	why = decision(hook, monkeypatch, tmp_path, win, tmp_path)["permissionDecisionReason"]
+	check = re.search(r"`(ssh chronicrecord .*?) && <this command>`", why).group(1)
+	assert "rig.py status" in check
+	assert decision(hook, monkeypatch, tmp_path, check + " && " + win, tmp_path) is None
+
+
+def test_an_error_in_judging_transfers_leaves_the_rest_of_the_hook_working(hook, monkeypatch, tmp_path):
+	def broken(*args, **kwargs):
+		raise RuntimeError("broken")
+	monkeypatch.setattr(hook, "large_transfer", broken)
+	assert decision(hook, monkeypatch, tmp_path, DOWNLOAD, tmp_path) is None
+	d = decision(hook, monkeypatch, tmp_path, TRAIN.replace("linuxbox", "evo-x2"), tmp_path)
+	assert d["permissionDecision"] == "deny"
 
 
 @pytest.fixture
