@@ -10,15 +10,16 @@ benchmarks, builds and inference run at the same time spoil each other's timings
 `# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
 
 It also holds a large transfer onto a lab machine, which loads the disk however little CPU it uses, so the marker does
-not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf, ollama
-or gh release pull, an scp or rsync from another machine; from this Mac, an scp, rsync or `ssh ... < file` of 100 MB or
-more. It passes behind a check of that machine's rig in the same command that stops it when the rig is held
-(`ssh <host> '~/sleap-bench/rig.sh status' | grep '^rig free' && ...`; || exit, if, until and while work too), inside a
-rig job there (not this Mac's), or capped (curl --limit-rate 20M, --max-filesize 90M). The hook reads only the command and
-never contacts a machine. When it can't tell a size: a download is held unless its URL or file name is of a small kind
-(a page, .json, a script, a key, SHA256SUMS); a file on this Mac it can't read is let through. Not seen: pip, apt, conda
-and git clone, docker build and run, a transfer whose text is in a shell variable, tar or cat piped into ssh, a script on
-the machine with no copy here.
+not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf,
+ollama or gh release or run download, an scp or rsync from another machine or onto another lab machine (whose rig then
+counts); from this Mac, an scp, rsync or `ssh ... < file` of 100 MB or more. It passes behind a check of that machine's
+rig in the same command that stops it when the rig is held (`ssh <host> '~/sleap-bench/rig.sh status' | grep '^rig
+free' && ...`; || exit, if, until and while work too), inside a rig job there (not this Mac's), or capped (curl
+--limit-rate 20M, --max-filesize 90M). The hook reads only the command and never contacts a machine. When it can't tell
+a size: a download is held unless its URL or file name is of a small kind (a page, .json, a script, a key, SHA256SUMS);
+a file on this Mac it can't read is let through. Not seen: pip, apt, conda and git clone, docker build and run, a
+transfer whose text is in a shell variable, tar or cat piped into ssh, an ssh inside an ssh, a script on the machine
+with no copy here.
 
 The marker does not excuse a LUC3D test: every LUC3D test on this Mac goes through the lock, however small (a test
 script handed to node, bun or deno under a LUC3D checkout's tests/ or scripts/bench/, a headed run through its
@@ -932,6 +933,10 @@ def redirect_of(cmd):
 			return m.group(1) or (cmd[i + 1] if i + 1 < len(cmd) else None)
 	return None
 
+def small_file(path):
+	"""Whether a file to copy is of a small kind; a folder (x/) is not, as a web page's address is."""
+	return bool(SMALL_KINDS.search(path)) and not path.endswith("/")
+
 def on_disk(path):
 	return bool(path) and str(path).lower() not in ("/dev/null", "nul", "$null", "-", "/dev/stdout", "/dev/stderr")
 
@@ -953,7 +958,7 @@ def downloads(prog, args, pipe, i):
 	verb = [a for a in args if not a.startswith("-")][:2]
 	if (n in ("docker", "podman") and (verb[:1] == ["pull"] or verb in (["image", "pull"], ["compose", "pull"]))
 			or n in ("hf", "huggingface-cli") and verb[:1] == ["download"] or n == "ollama" and verb[:1] == ["pull"]
-			or n == "gh" and verb == ["release", "download"] or n == "git" and verb == ["lfs", "pull"]):
+			or n == "gh" and verb in (["release", "download"], ["run", "download"]) or n == "git" and verb == ["lfs", "pull"]):
 		return " ".join([n] + verb)
 	if n in ("invoke-webrequest", "iwr", "start-bitstransfer"):
 		low = [a.lower() for a in args]
@@ -986,17 +991,20 @@ def downloads(prog, args, pipe, i):
 		return None  # an API's answer saved as x.json, a page, a checksum list
 	return "%s to a file" % n
 
-def judge_transfers(text, ctx, win=False, gates=frozenset(), depth=0):
-	"""What a shell text run on a lab machine downloads or copies onto it that is large or may be, outside a rig job and
-	not behind a check of its rig; None if nothing."""
+def judge_transfers(text, ctx, win=False, gates=frozenset(), depth=0, labs=frozenset()):
+	"""(the other lab machine it is pushed to or None, what) for what a shell text run on a lab machine downloads or
+	copies onto it, or onto another one, that is large or may be; None if nothing, or if it is behind its gate: "here" (a
+	check of this machine's rig, or a rig job on it), or the other machine's name (a check of that one's)."""
 	if depth > 4:
 		return None
 	text, docs = split_heredocs(text)
 	if win:  # C:\x\curl.exe; { } of PowerShell
 		text = re.sub(r"[{}]", " ; ", re.sub(r"\\(?!\")", "/", text))
-	for cmd, pipe, i, behind in gated_commands(shell_tokens(text), gate_there, gates):
-		if behind or JOB.search(" ".join(cmd)):
-			continue
+	for cmd, pipe, i, behind in gated_commands(shell_tokens(text), lambda p: gate_from_here(p) or gate_there(p), gates):
+		if JOB.search(" ".join(cmd)):  # a rig job here: what it runs may still push to another machine
+			if "--" not in cmd:
+				continue
+			cmd, behind = cmd[cmd.index("--") + 1:], behind | {"here"}
 		k = program_at(cmd)
 		while k is not None and k < len(cmd) and name_of(cmd[k]) in LAUNCHERS and name_of(cmd[k]) + " pull" != " ".join(
 				cmd[k:k + 2]):  # setsid -f bash -c ..., docker exec <name> sh -c ...
@@ -1015,27 +1023,30 @@ def judge_transfers(text, ctx, win=False, gates=frozenset(), depth=0):
 			j = next((j for j, a in enumerate(args) if re.match(r"(?i)^(?:-c(?:ommand)?|/c|/k)$", a)), None)
 			inner = " ".join(args[j + 1:]) if j is not None else None
 		if inner:
-			why = judge_transfers(inner, ctx, win, behind, depth + 1)
+			why = judge_transfers(inner, ctx, win, behind, depth + 1, labs)
 			if why:
 				return why
 			continue
-		why = downloads(prog, args, pipe, i)
+		why = None if "here" in behind else downloads(prog, args, pipe, i)
 		if why:
-			return why
-		if n in ("scp", "rsync"):  # onto this machine from another: its size isn't known here
+			return None, why
+		if n in ("scp", "rsync"):  # between two machines: its size isn't known here
 			rest = options_of(args, SCP_VALUES if n == "scp" else set("eTfB"), RSYNC_LONG)[1]
-			if len(rest) > 1 and not host_of(rest[-1], scp=True) and not capped(n, args) and any(
-					host_of(s, scp=True) and not SMALL_KINDS.search(s) for s in rest[:-1]):
-				return "%s from another machine" % n
+			to = host_of(rest[-1], scp=True) if len(rest) > 1 else None
+			if len(rest) > 1 and not capped(n, args) and not all(small_file(s) for s in rest[:-1]):
+				if to in labs and to not in behind:
+					return to, "%s from another machine" % n
+				if not to and "here" not in behind and any(host_of(s, scp=True) and not small_file(s) for s in rest[:-1]):
+					return None, "%s from another machine" % n
 		if n in READONLY:
 			continue
 		for ref in SCRIPT_REF.findall(" ".join(cmd[k:])):  # a script it starts, where there is a copy to read
 			code = next((d["body"] for d in docs if d["target"] and base_of(d["target"]) == ref), None) or ctx.content_of(ref)
 			code = code_of(code or "")
 			if code and not JOB.search(code):
-				why = judge_transfers(code, ctx, win, behind, depth + 1)
+				why = judge_transfers(code, ctx, win, behind, depth + 1, labs)
 				if why:
-					return "%s runs %s" % (ref, why)
+					return why[0], "%s runs %s" % (ref, why[1])
 	return None
 
 RSYNC_LONG = ("exclude", "include", "exclude-from", "include-from", "files-from", "bwlimit", "rsh", "rsync-path",
@@ -1101,23 +1112,25 @@ def large_transfer(command, ctx, hosts, wins=frozenset(), gates=frozenset(), dep
 				return r
 			continue
 		for kind, host, payload, stdin in remote_calls(cmd):
-			if (host not in hosts and host not in wins) or host in behind:
-				continue
-			if kind == "ssh":
-				win = host in wins
-				why = judge_transfers(payload, ctx, win) if payload else None
+			lab = host in hosts or host in wins
+			if kind == "ssh":  # another machine (a cluster) can still push onto a lab machine
+				win, labs = host in wins, frozenset(hosts | wins) - {host}
+				there = behind | {"here"} if host in behind or not lab else behind
+				why = judge_transfers(payload, ctx, win, there, 0, labs) if payload else None
 				if not why and stdin and not JOB.search(payload):
-					if size_here([stdin], ctx) >= LARGE:
-						why = "%s on its input, 100 MB or more" % base_of(stdin)
+					if "here" not in there and size_here([stdin], ctx) >= LARGE:
+						why = None, "%s on its input, 100 MB or more" % base_of(stdin)
 					elif stdin.lower().endswith(RUNNERS):
 						code = code_of(ctx.content_of(stdin) or "")
-						why = None if JOB.search(code) else judge_transfers(code, ctx, win)
+						why = None if JOB.search(code) else judge_transfers(code, ctx, win, there, 0, labs)
 				if not why and not JOB.search(payload) and not re.match(r"\s*(python|node|uv\b)", payload or ""):
 					for d in docs:
 						if (d["ssh"] or d["piped"]) and not JOB.search(code_of(d["body"])):
-							why = why or judge_transfers(code_of(d["body"]), ctx, win)
+							why = why or judge_transfers(code_of(d["body"]), ctx, win, there, 0, labs)
 				if why:
-					return host, "a large transfer (%s)" % why
+					return why[0] or host, "a large transfer (%s)" % why[1]
+				continue
+			if not lab or host in behind:
 				continue
 			args = cmd[k + 1:]
 			o, rest = options_of(args, SCP_VALUES if kind == "scp" else set("eTfB"), RSYNC_LONG)
@@ -1127,7 +1140,7 @@ def large_transfer(command, ctx, hosts, wins=frozenset(), gates=frozenset(), dep
 				if kind == "rsync" and (a.startswith("--exclude=") or a == "--exclude" and j + 1 < len(args))]
 			if size_here([s for s in rest[:-1] if not host_of(s, scp=True)], ctx, [s.strip("/") for s in skip]) >= LARGE:
 				return host, "a large transfer (%s of 100 MB or more)" % kind
-			if any(host_of(s, scp=True) and not SMALL_KINDS.search(s) for s in rest[:-1]):
+			if any(host_of(s, scp=True) and not small_file(s) for s in rest[:-1]):
 				return host, "a large transfer (%s from another machine)" % kind
 	return None
 
@@ -1403,6 +1416,17 @@ CASES = [  # (command, heavy?)
 	("ssh vm-oline 'curl.exe -s -m 600 -o C:\\x\\chrome.dll http://10.0.0.1:8765/chrome.dll'", True),
 	("ssh chronicrecord 'powershell -NoProfile -Command \"Invoke-WebRequest https://x.org/n.zip -OutFile n.zip\"'", True),
 	("ssh evo-x2 'scp -q jetson:~/x/big.tar .'", True),
+	("ssh evo-x2 'gh run download 123 -R o/r'", True),
+	# pushed from one machine onto another: the rig that counts is the one it lands on
+	("ssh jetson 'scp -q ~/x/big.tar evo-x2:'", True),
+	("ssh jetson 'rsync -a ~/data/ evo-x2:data/'  # rig: skip a copy", True),
+	("ssh cluster 'scp out.tar evo-x2:~/x/'", True),
+	("ssh jetson '~/sleap-bench/rig.sh run --log-dir x me cp -- scp big.tar evo-x2:'", True),
+	("ssh jetson '~/sleap-bench/rig.sh status | grep \"^rig free\" && scp big.tar evo-x2:'", True),
+	("GATE && ssh jetson 'scp big.tar evo-x2:'", False),
+	("ssh jetson \"ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free' && docker pull x\"", True),
+	("ssh jetson \"ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free' && scp big.tar evo-x2:\"", False),
+	("ssh jetson 'scp out.json evo-x2:; scp -l 160000 big.tar evo-x2:; scp big.tar cluster:; cp big.tar /mnt/x/'", False),
 	# the rig checked first, in the same command
 	("GATE && ssh evo-x2 'curl -fO https://x.org/a.img'", False),
 	("GATE && ssh evo-x2 'curl -fO https://x.org/a.img'  # rig: skip a download", False),
