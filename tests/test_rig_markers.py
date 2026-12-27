@@ -148,15 +148,16 @@ def test_old_markers_of_ended_rig_py_processes_are_removed(root, monkeypatch):
 # Holding back a python.exe it can't tell yet
 
 def simulated_time(monkeypatch, start_age=0.0):
-	"""The clocks Watch.holds reads, at a time only the test and rig.py's own sleeps move, so that a slow machine
-	changes nothing: clock["t"] s since the first look, start_age s after T0 (fake's start time). Ends a wait
-	that would never end."""
+	"""The clocks Watch.holds, wait_quiet and watch read, at a time only the test and rig.py's own sleeps move, so
+	that a slow machine changes nothing: clock["t"] s since the first look, start_age s after T0 (fake's start
+	time). Ends a wait that would never end."""
 	clock = {"t": 0.0}
 	def sleep(s):
 		clock["t"] += s
 		assert clock["t"] < 60, "rig.py still waits after 60 simulated seconds"
 	monkeypatch.setattr(rig.time, "sleep", sleep)
 	monkeypatch.setattr(rig.time, "perf_counter", lambda: clock["t"])
+	monkeypatch.setattr(rig.time, "monotonic", lambda: clock["t"])
 	monkeypatch.setattr(rig, "filetime_now", lambda: T0 + int((start_age + clock["t"]) * S))
 	return clock
 
@@ -264,10 +265,11 @@ class Lock:
 
 def run_ending_beside(monkeypatch, marks_itself):
 	"""The last line of a run whose last look sees pid 500 start, a python.exe it can't tell: one that marks
-	itself 3 looks later (a rig.py over ssh), or never does; and its log. Those 3 looks come about 0.4 s after
-	it starts here (a 0.2 s sleep, then 0.05 s apart), more on a loaded machine: on GitHub's 3-core macOS runner
-	they once came after the 0.5 s this test used to wait, and the rig.py was counted. So it waits 2 s"""
-	monkeypatch.setattr(rig, "MARK_WAIT", 2.0)
+	itself 3 looks later (a rig.py over ssh), or never does; and its log. On simulated time: on GitHub's 3-core
+	macOS runner, those 3 looks once took longer than the wait, and the rig.py was counted"""
+	monkeypatch.setattr(rig, "MARK_WAIT", 5.0)
+	monkeypatch.setattr(rig, "PERIOD", 1.0)
+	simulated_time(monkeypatch)
 	monkeypatch.setattr(rig, "NVSMI", None)
 	state = {"looks": 0, "start": None}
 	def scan(own=()):
