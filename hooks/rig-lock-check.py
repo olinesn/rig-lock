@@ -9,6 +9,18 @@ benchmarks, builds and inference run at the same time spoil each other's timings
 (MODE "deny") and tells the session how to run it under the lock, or how to say it may run outside it:
 `# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
 
+It also holds a large transfer onto a lab machine, which loads the disk however little CPU it uses, so the marker does
+not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf,
+ollama or gh release or run download, an scp or rsync from another machine or onto another lab machine (whose rig then
+counts); from this Mac, an scp, rsync or `ssh ... < file` of 100 MB or more. It passes behind a check of that machine's
+rig in the same command that stops it when the rig is held (`ssh <host> '~/sleap-bench/rig.sh status' | grep '^rig
+free' && ...`; || exit, if, until and while work too), inside a rig job there (not this Mac's), or capped (curl
+--limit-rate 20M, --max-filesize 90M). The hook reads only the command and never contacts a machine. When it can't tell
+a size: a download is held unless its URL or file name is of a small kind (a page, .json, a script, a key, SHA256SUMS);
+a file on this Mac it can't read is let through. Not seen: pip, apt, conda and git clone, docker build and run, a
+transfer whose text is in a shell variable, tar or cat piped into ssh, an ssh inside an ssh, a script on the machine
+with no copy here.
+
 The marker does not excuse a LUC3D test: every LUC3D test on this Mac goes through the lock, however small (a test
 script handed to node, bun or deno under a LUC3D checkout's tests/ or scripts/bench/, a headed run through its
 scripts/browser-lock.mjs unless that takes the rig itself, or its validate_slp_sleap_compat.py). A LUC3D
@@ -40,7 +52,8 @@ The lab machines' other names stay out of the repository this hook lives in: ~/.
 lists them, one ~/.ssh/config host name per line, with `win` after a Windows lab PC's; # starts a comment. Without
 that file only the hosts named here are judged.
 
-Without ~/sleap-bench/rig.py, or off macOS, it does nothing. It fails open: any error lets the command run.
+Without ~/sleap-bench/rig.py, or off macOS, it does nothing. It fails open: any error lets the command run (one in
+judging transfers leaves the rest of the hook working).
 Test: /usr/bin/python3 ~/.claude/hooks/rig-lock-check.py --self-test
 """
 
@@ -140,7 +153,7 @@ HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
 
 def split_heredocs(command):
 	"""The command without its heredoc bodies, and the bodies: [{target: file it is written to or None, body,
-	ssh: fed to an ssh}]."""
+	ssh: fed to an ssh, piped: through a pipe}]."""
 	lines, out, docs, i = command.split("\n"), [], [], 0
 	while i < len(lines):
 		line = lines[i]
@@ -158,7 +171,8 @@ def split_heredocs(command):
 		t = (re.search(r">\s*(['\"]?)([^\s'\";&|<>]+)\1\s*$", before)
 			or re.search(r"\btee\s+(?:-a\s+)?(['\"]?)([^\s'\";&|<>]+)\1\s*$", before))
 		docs.append({"target": t.group(2) if t else None, "body": "\n".join(body),
-			"ssh": bool(re.search(r"(?:^|[\s;&|()'\"])ssh(?:\s|$)", before))})
+			"ssh": bool(re.search(r"(?:^|[\s;&|()'\"])ssh(?:\s|$)", before)),
+			"piped": bool(re.match(r"[^;&]*\|\s*(?:\S+\s+)?ssh\s", line[m.end():]))})  # cat <<EOF | ssh ...
 	return "\n".join(out), docs
 
 class Ctx:
@@ -754,9 +768,386 @@ def check_remote(cmd, ctx, hosts, wins=frozenset()):
 					return host, "it copies %s there, and %s" % (base_of(src), w)
 	return None
 
-def check(command, ctx=None, hosts=None, wins=None):
+# --- large transfers onto a lab machine: the marker does not excuse them -----------------------------------------
+# A download or a copy can load a disk far past the 50 MB/s at which rig.py calls a run spoiled, with no CPU load at
+# all. So one that is large, or may be, must come after a check of that machine's rig in the same command, which stops
+# it when the rig is held, or run inside a rig job there. The hook reads the command and never contacts the machine: a
+# slow or unreachable one costs nothing here, and at run time its check fails, so the transfer does not start.
+LARGE = 100e6  # bytes: below it, a disk can't stay over 50 MB/s for the two looks, 2 s apart, that spoil a run
+SLOW = 30e6  # bytes/s: a transfer capped at this or less (curl --limit-rate, rsync --bwlimit ...) stays well under 50 MB/s
+# Downloads whose size nobody states: these kinds are small; any other, or one behind a variable, may be large
+SMALL_KINDS = re.compile(r"(?i)(?:/|\.(?:html?|json|txt|md|rst|xml|ya?ml|toml|ini|cfg|conf|list|repo|rules|service|py|sh|"
+	r"ps1|bat|cmd|m?js|css|svg|png|jpe?g|ico|c|h|cpp|patch|diff|gpg|asc|key|pem|crt|sig|sha\d+|md5)|"
+	r"/[\w.-]*(?:SUMS?|LICENSE|README)[\w.-]*)$")
+STATUS = re.compile(r"\brig\.(?:sh|py)[\"']?\s+status\b", re.I)
+OPERATOR = re.compile(r"&&|\|\||\|&|;;|[;&|()\n]")
+LAUNCHERS = {"setsid", "ionice", "chrt", "taskset", "xargs", "flock", "systemd-run", "docker", "podman", "try", "&"}
+CURL_VALUES = set("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+WGET_VALUES = set("aABDeiIlOoPQRtTUwX")
+
+def shell_tokens(text):
+	"""tokens_of with each operator a token of its own and 2>&1 left out; a line that can't be split is left out."""
+	text = re.sub(r"&>", ">", re.sub(r"\d*>&\d+", " ", text))
+	tokens = tokens_of(text)
+	if tokens is None:
+		tokens = [t for line in text.split("\n") for t in (tokens_of(line) or []) + ["\n"]]
+	for t in tokens:
+		if t and set(t) <= set(";&|()\n"):
+			yield from OPERATOR.findall(t)
+		else:
+			yield t
+
+def gated_commands(tokens, gate_of, gates=frozenset()):
+	"""(simple command, its pipeline, its place in it, the gates it is behind) for each simple command of a shell
+	text. gate_of(pipeline) names the rig a pipeline finds free, or None. A command is behind it when it runs only if
+	that succeeded: gate && it (a group or a loop too), gate || exit, if gate; then it, until gate; do ...; done; it,
+	and the same with ! (if ! gate; then exit; fi; while ! gate; do ...; done)."""
+	base = cur = frozenset(gates)
+	frames, words, pipe, last, busy, exits, negated = [], [], [], None, None, None, False  # busy: a gate after !
+	def push(kind):
+		frames.append({"kind": kind, "base": base, "cur": cur, "exits": exits, "left": False, "until": None,
+			"busy": None, "then_left": None})
+	for t in list(tokens) + ["\n"]:
+		op = bool(OPERATOR.fullmatch(t))
+		if op and t in ("|", "|&"):
+			pipe, words = pipe + [words], []
+			continue
+		if op:
+			if t == "\n" and not words:
+				continue  # after && or |, or an empty line
+			if words:
+				pipe, words = pipe + [words], []
+			ran, last = bool(pipe), gate_of(pipe) if pipe else None
+			last, busy, negated = (None, last, False) if negated else (last, None, False)
+			for i, cmd in enumerate(pipe):
+				if cmd:
+					yield cmd, pipe, i, cur
+			if ran and pipe[0][:1] and pipe[0][0] in ("exit", "return", "continue", "break"):
+				if exits:
+					base |= {exits}
+				elif frames:
+					frames[-1]["left"] = True
+			pipe = []
+			if t == "&&":
+				if last:
+					cur |= {last}
+			elif t == "||":
+				cur, exits = base, last
+				continue
+			elif t == "(":
+				push("(")
+				base = cur
+			elif t == ")":
+				if frames and frames[-1]["kind"] == "(":
+					f = frames.pop()
+					base, cur = f["base"], f["cur"]
+			else:
+				cur = base
+			exits = None
+			continue
+		if not words and t == "!":
+			negated = True
+		elif not words and t in ("{", "if", "while", "until"):
+			push(t)
+			base, exits = cur, None
+		elif not words and t in ("then", "do", "else", "elif") and frames:
+			f = frames[-1]
+			base = f["cur"]
+			if t in ("then", "do") and busy:
+				f["busy"], f["until"], f["left"] = busy, busy if t == "do" and f["kind"] == "while" else None, False
+			elif t in ("else", "elif") and f["busy"]:
+				base, f["then_left"] = base | {f["busy"]}, f["left"]
+			if last and t in ("then", "do") and f["kind"] in ("if", "while"):
+				base |= {last}
+			elif last and t == "do" and f["kind"] == "until":
+				f["until"] = last
+			cur, last = base, None
+		elif not words and t in ("}", "fi", "done", "esac"):
+			if frames and frames[-1]["kind"] != "(":
+				f = frames.pop()
+				base, cur = f["base"], f["cur"]
+				left = f["left"] if f["then_left"] is None else f["then_left"]
+				free = f["until"] or (f["exits"] if t == "}" and f["left"] else f["busy"] if t == "fi" and left else None)
+				if free:
+					base, cur = base | {free}, cur | {free}
+		else:
+			if not words and t in ("for", "case", "select"):
+				push(t)
+				base = cur
+			words.append(t)
+
+def finds_free(pipe):
+	"""Whether a pipeline ends in a grep that succeeds only on rig.py status's first line, `rig free`."""
+	last = pipe[-1]
+	return (len(pipe) > 1 and bool(last) and name_of(last[0]) in ("grep", "egrep")
+		and not any(re.match(r"-\w*v|--invert", a) for a in last[1:])
+		and any(re.fullmatch(r"\^?rig free\b.*", a) for a in last[1:]))
+
+def gate_there(pipe):
+	"""The gate of a pipeline that runs on the lab machine: rig.sh status | grep '^rig free'."""
+	return "here" if finds_free(pipe) and STATUS.search(" ".join(pipe[0])) else None
+
+def gate_from_here(pipe):
+	"""The machine a pipeline on this Mac finds free: ssh <host> '... rig.sh status' | grep '^rig free'."""
+	if finds_free(pipe):
+		for kind, host, payload, _ in remote_calls(pipe[0]):
+			if kind == "ssh" and STATUS.search(payload):
+				return host
+	return None
+
+def bytes_of(text, unit=1):
+	"""A size or rate as curl, wget and rsync write it (20M, 1.5G, 20000), in bytes (a bare number is in unit), or None."""
+	m = re.fullmatch(r"(?i)(\d+(?:\.\d+)?)([kmgt]?)(?:i?b)?", text or "")
+	return float(m.group(1)) * (1024 ** "kmgt".index(m.group(2).lower()) * 1024 if m.group(2) else unit) if m else None
+
+def options_of(args, short, long=()):
+	"""({option: its value or True}, the other words) of a command; short: the letters, long: the names (without --) that
+	take a value from the next word. Redirections are left to redirect_of."""
+	opts, rest, i = {}, [], 0
+	while i < len(args):
+		a = args[i]
+		i += 1
+		if a.startswith("--"):
+			k, eq, v = a[2:].partition("=")
+			if not eq and k in long and i < len(args):
+				v, i = args[i], i + 1
+			opts[k] = v or True
+		elif a.startswith("-") and len(a) > 1:
+			for j, ch in enumerate(a[1:], 2):
+				if ch in short:
+					opts[ch] = a[j:] or (args[i] if i < len(args) else True)
+					i += not a[j:]
+					break
+				opts[ch] = True
+		elif re.match(r"\d?>>?$", a):
+			i += 1
+		elif not re.match(r"\d?>", a):
+			rest.append(a)
+	return opts, rest
+
+def redirect_of(cmd):
+	"""The file a simple command's output goes to, or None."""
+	for i, t in enumerate(cmd):
+		m = re.fullmatch(r"1?>>?(.*)", t)
+		if m:
+			return m.group(1) or (cmd[i + 1] if i + 1 < len(cmd) else None)
+	return None
+
+def small_file(path):
+	"""Whether a file to copy is of a small kind; a folder (x/) is not, as a web page's address is."""
+	return bool(SMALL_KINDS.search(path)) and not path.endswith("/")
+
+def on_disk(path):
+	return bool(path) and str(path).lower() not in ("/dev/null", "nul", "$null", "-", "/dev/stdout", "/dev/stderr")
+
+def written_later(pipe, i):
+	"""Whether what command i of a pipeline prints is written to disk: by itself (> file), or by tar, tee, dd ... after it."""
+	if on_disk(redirect_of(pipe[i])):
+		return True
+	for cmd in pipe[i + 1:]:
+		k = program_at(cmd) if cmd else None
+		n = name_of(cmd[k]) if k is not None else ""
+		if n in ("tar", "bsdtar", "tee", "dd", "cpio") or (n in ("cat", "gunzip", "zcat", "gzip", "pigz", "xz", "unxz",
+				"xzcat", "zstd", "zstdcat", "unzstd", "bunzip2", "bzcat", "pv") and on_disk(redirect_of(cmd))):
+			return True
+	return False
+
+def downloads(prog, args, pipe, i):
+	"""What a simple command run on a lab machine downloads onto its disk, if that is large or may be; else None."""
+	n = re.sub(r"\.exe$", "", name_of(prog))
+	verb = [a for a in args if not a.startswith("-")][:2]
+	if (n in ("docker", "podman") and (verb[:1] == ["pull"] or verb in (["image", "pull"], ["compose", "pull"]))
+			or n in ("hf", "huggingface-cli") and verb[:1] == ["download"] or n == "ollama" and verb[:1] == ["pull"]
+			or n == "gh" and verb in (["release", "download"], ["run", "download"]) or n == "git" and verb == ["lfs", "pull"]):
+		return " ".join([n] + verb)
+	if n in ("invoke-webrequest", "iwr", "start-bitstransfer"):
+		low = [a.lower() for a in args]
+		url = next((a for a in args if "://" in a), "")
+		return n if (n == "start-bitstransfer" or "-outfile" in low) and not SMALL_KINDS.search(url) else None
+	if n == "curl":
+		o, urls = options_of(args, CURL_VALUES, ("output", "limit-rate", "max-filesize", "url", "output-dir", "max-time",
+			"header", "user", "retry", "data", "request", "user-agent", "write-out", "connect-timeout", "range"))
+		urls += [o["url"]] if isinstance(o.get("url"), str) else []
+		out = o.get("o") or o.get("output")
+		saved = on_disk(out) or "O" in o or "remote-name" in o or "remote-name-all" in o or (
+			(not out or out == "-") and written_later(pipe, i))
+		if "I" in o or "head" in o or (bytes_of(o.get("max-filesize")) or LARGE) < LARGE:
+			return None
+	elif n in ("wget", "aria2c"):
+		o, urls = options_of(args, WGET_VALUES if n == "wget" else set("dioxsjk"), ("output-document", "limit-rate",
+			"directory-prefix", "max-download-limit", "max-overall-download-limit", "input-file", "timeout", "tries"))
+		out = o.get("O") or o.get("output-document") if n == "wget" else None
+		saved = written_later(pipe, i) if out in ("-", "/dev/stdout") else on_disk(out or "a file")
+		if "spider" in o:
+			return None
+	else:
+		return None
+	rate = bytes_of(o.get("limit-rate") or o.get("max-overall-download-limit"))
+	if not saved or (rate and rate <= SLOW):
+		return None
+	urls = [re.split(r"[?#]", u)[0] for u in urls]
+	named = out if isinstance(out, str) and on_disk(out) else redirect_of(pipe[i]) or ""
+	if SMALL_KINDS.search(named) or (urls and all(SMALL_KINDS.search(u) for u in urls)):
+		return None  # an API's answer saved as x.json, a page, a checksum list
+	return "%s to a file" % n
+
+def judge_transfers(text, ctx, win=False, gates=frozenset(), depth=0, labs=frozenset()):
+	"""(the other lab machine it is pushed to or None, what) for what a shell text run on a lab machine downloads or
+	copies onto it, or onto another one, that is large or may be; None if nothing, or if it is behind its gate: "here" (a
+	check of this machine's rig, or a rig job on it), or the other machine's name (a check of that one's)."""
+	if depth > 4:
+		return None
+	text, docs = split_heredocs(text)
+	if win:  # C:\x\curl.exe; { } of PowerShell
+		text = re.sub(r"[{}]", " ; ", re.sub(r"\\(?!\")", "/", text))
+	for cmd, pipe, i, behind in gated_commands(shell_tokens(text), lambda p: gate_from_here(p) or gate_there(p), gates):
+		if JOB.search(" ".join(cmd)):  # a rig job here: what it runs may still push to another machine
+			if "--" not in cmd:
+				continue
+			cmd, behind = cmd[cmd.index("--") + 1:], behind | {"here"}
+		k = program_at(cmd)
+		while k is not None and k < len(cmd) and name_of(cmd[k]) in LAUNCHERS and name_of(cmd[k]) + " pull" != " ".join(
+				cmd[k:k + 2]):  # setsid -f bash -c ..., docker exec <name> sh -c ...
+			if name_of(cmd[k]) in ("docker", "podman") and cmd[k + 1:k + 2] not in (["exec"], ["run"]):
+				break
+			k = next((j for j in range(k + 1, len(cmd)) if name_of(cmd[j]) in SHELLS | {"curl", "wget", "aria2c",
+				"docker", "podman", "hf", "huggingface-cli", "curl.exe"}), None)
+		if k is None:
+			continue
+		prog, args = cmd[k], cmd[k + 1:]
+		n = re.sub(r"\.exe$", "", name_of(prog))
+		inner = None
+		if n in SHELLS:
+			inner = next((args[j + 1] for j, a in enumerate(args[:-1]) if re.match(r"^-[a-z]*c$", a)), None)
+		elif n in ("powershell", "pwsh", "cmd"):
+			j = next((j for j, a in enumerate(args) if re.match(r"(?i)^(?:-c(?:ommand)?|/c|/k)$", a)), None)
+			inner = " ".join(args[j + 1:]) if j is not None else None
+		if inner:
+			why = judge_transfers(inner, ctx, win, behind, depth + 1, labs)
+			if why:
+				return why
+			continue
+		why = None if "here" in behind else downloads(prog, args, pipe, i)
+		if why:
+			return None, why
+		if n in ("scp", "rsync"):  # between two machines: its size isn't known here
+			rest = options_of(args, SCP_VALUES if n == "scp" else set("eTfB"), RSYNC_LONG)[1]
+			to = host_of(rest[-1], scp=True) if len(rest) > 1 else None
+			if len(rest) > 1 and not capped(n, args) and not all(small_file(s) for s in rest[:-1]):
+				if to in labs and to not in behind:
+					return to, "%s from another machine" % n
+				if not to and "here" not in behind and any(host_of(s, scp=True) and not small_file(s) for s in rest[:-1]):
+					return None, "%s from another machine" % n
+		if n in READONLY:
+			continue
+		for ref in SCRIPT_REF.findall(" ".join(cmd[k:])):  # a script it starts, where there is a copy to read
+			code = next((d["body"] for d in docs if d["target"] and base_of(d["target"]) == ref), None) or ctx.content_of(ref)
+			code = code_of(code or "")
+			if code and not JOB.search(code):
+				why = judge_transfers(code, ctx, win, behind, depth + 1, labs)
+				if why:
+					return why[0], "%s runs %s" % (ref, why[1])
+	return None
+
+RSYNC_LONG = ("exclude", "include", "exclude-from", "include-from", "files-from", "bwlimit", "rsh", "rsync-path",
+	"filter", "partial-dir", "timeout", "chmod", "out-format", "log-file", "max-size", "min-size")
+
+def capped(prog, args):
+	"""Whether an scp (-l, Kbit/s) or rsync (--bwlimit, KB/s) is held to SLOW."""
+	o = options_of(args, SCP_VALUES if prog == "scp" else set("eTfB"), RSYNC_LONG)[0]
+	if prog == "scp":
+		rate = bytes_of(o.get("l"), 125) if isinstance(o.get("l"), str) else None
+	else:
+		rate = bytes_of(o.get("bwlimit"), 1024) if isinstance(o.get("bwlimit"), str) else None
+	return bool(rate) and rate <= SLOW
+
+def size_here(paths, ctx, skip=()):
+	"""The bytes of files and folders on this Mac, counted up to LARGE; what can't be read (a variable, a file this same
+	command makes) counts as nothing. skip: rsync's --exclude names."""
+	import glob, time
+	total, files, end = 0, 0, time.monotonic() + 2
+	for path in paths:
+		p = ctx.expand(path)
+		if not p:
+			continue
+		p = p if os.path.isabs(p) else os.path.join(ctx.cwd, p)
+		for top in ([p] if os.path.exists(p) else glob.glob(p)):
+			if os.path.isfile(top):
+				total += os.path.getsize(top)
+				continue
+			for d, subs, names in os.walk(top):
+				subs[:] = [s for s in subs if not any(fnmatch.fnmatchcase(s, x) for x in skip)]
+				for f in names:
+					files += 1
+					if not any(fnmatch.fnmatchcase(f, x) for x in skip):
+						try:
+							total += os.lstat(os.path.join(d, f)).st_size
+						except OSError:
+							pass
+				if total >= LARGE or files > 50000 or time.monotonic() > end:
+					break
+		if total >= LARGE:
+			break
+	return total
+
+def large_transfer(command, ctx, hosts, wins=frozenset(), gates=frozenset(), depth=0):
+	"""(host, what) if a Bash command on this Mac starts a large transfer onto a lab machine that is neither behind a
+	check of that machine's rig nor inside a rig job there; None if not. The marker makes no difference."""
+	if depth > 3 or not re.search(r"\b(?:ssh|scp|rsync)\b", command):
+		return None
+	text, docs = split_heredocs(command)
+	for cmd, _, _, behind in gated_commands(shell_tokens(text), gate_from_here, gates):
+		if note_vars_or_cd(cmd, ctx):
+			continue
+		k = program_at(cmd)
+		if k is not None and name_of(cmd[k]) in ("rig.sh", "rig.py") and "--" in cmd[k:]:
+			cmd = cmd[k + cmd[k:].index("--") + 1:]  # this Mac's rig lock says nothing about the other machine's
+			k = program_at(cmd) if cmd else None
+		if k is None:
+			continue
+		if name_of(cmd[k]) in SHELLS:
+			inner = next((cmd[j + 1] for j in range(k + 1, len(cmd) - 1) if re.match(r"^-[a-z]*c$", cmd[j])), None)
+			r = large_transfer(inner, ctx, hosts, wins, behind, depth + 1) if inner else None
+			if r:
+				return r
+			continue
+		for kind, host, payload, stdin in remote_calls(cmd):
+			lab = host in hosts or host in wins
+			if kind == "ssh":  # another machine (a cluster) can still push onto a lab machine
+				win, labs = host in wins, frozenset(hosts | wins) - {host}
+				there = behind | {"here"} if host in behind or not lab else behind
+				why = judge_transfers(payload, ctx, win, there, 0, labs) if payload else None
+				if not why and stdin and not JOB.search(payload):
+					if "here" not in there and size_here([stdin], ctx) >= LARGE:
+						why = None, "%s on its input, 100 MB or more" % base_of(stdin)
+					elif stdin.lower().endswith(RUNNERS):
+						code = code_of(ctx.content_of(stdin) or "")
+						why = None if JOB.search(code) else judge_transfers(code, ctx, win, there, 0, labs)
+				if not why and not JOB.search(payload) and not re.match(r"\s*(python|node|uv\b)", payload or ""):
+					for d in docs:
+						if (d["ssh"] or d["piped"]) and not JOB.search(code_of(d["body"])):
+							why = why or judge_transfers(code_of(d["body"]), ctx, win, there, 0, labs)
+				if why:
+					return why[0] or host, "a large transfer (%s)" % why[1]
+				continue
+			if not lab or host in behind:
+				continue
+			args = cmd[k + 1:]
+			o, rest = options_of(args, SCP_VALUES if kind == "scp" else set("eTfB"), RSYNC_LONG)
+			if capped(kind, args) or (kind == "rsync" and ("n" in o or "dry-run" in o or "files-from" in o)):
+				continue
+			skip = [a.split("=", 1)[1] if "=" in a else args[j + 1] for j, a in enumerate(args)
+				if kind == "rsync" and (a.startswith("--exclude=") or a == "--exclude" and j + 1 < len(args))]
+			if size_here([s for s in rest[:-1] if not host_of(s, scp=True)], ctx, [s.strip("/") for s in skip]) >= LARGE:
+				return host, "a large transfer (%s of 100 MB or more)" % kind
+			if any(host_of(s, scp=True) and not small_file(s) for s in rest[:-1]):
+				return host, "a large transfer (%s from another machine)" % kind
+	return None
+
+def check(command, ctx=None, hosts=None, wins=None, transfers=True):
 	"""(None for this Mac or the lab machine's name, what makes it heavy) if a Bash command starts a heavy run
-	outside the rig lock, or None. `# rig: skip` excuses any run but a LUC3D test."""
+	outside the rig lock, or a large transfer onto a lab machine whose rig it doesn't check first; None if neither.
+	`# rig: skip` excuses any run but a LUC3D test, and no large transfer. transfers=False: judge only runs."""
 	if not command:
 		return None
 	skip = SKIP.search(command)
@@ -767,6 +1158,12 @@ def check(command, ctx=None, hosts=None, wins=None):
 		more, more_win = local_hosts()
 		hosts = hosts if hosts is not None else rig_hosts(RIG_HOSTS | more)
 		wins = wins if wins is not None else rig_hosts(WIN_HOSTS | more_win)
+	if transfers:
+		c = Ctx(cwd=ctx.cwd, search=ctx.search, docs=docs)
+		c.vars = dict(ctx.vars)
+		r = large_transfer(command, c, hosts, wins)
+		if r:
+			return r
 	tokens = tokens_of(stripped)
 	if tokens is None:
 		tokens = tokens_of(stripped.split("\n", 1)[0]) or []
@@ -801,12 +1198,27 @@ def main():
 	if data.get("tool_name") != "Bash":
 		return
 	command = (data.get("tool_input") or {}).get("command") or ""
-	ctx = Ctx(cwd=data.get("cwd"), search=[scratchpad_of(data)])
-	r = check(command, ctx)
+	def ctx():
+		return Ctx(cwd=data.get("cwd"), search=[scratchpad_of(data)])
+	try:
+		r = check(command, ctx())
+	except Exception:  # judging transfers broke: judge the runs, as without it
+		r = check(command, ctx(), transfers=False)
 	if not r:
 		return
 	host, why = r
-	if host is not None and "on a Windows lab PC" in why:
+	if why.startswith("a large transfer"):
+		windows = host in rig_hosts(WIN_HOSTS | local_hosts()[1])
+		status = ("powershell -NoProfile -Command \"& $env:RIG_PYTHON C:\\campy_data\\live\\rig.py status\"" if windows
+			else "~/sleap-bench/rig.sh status")
+		text = ("The rig lock on %s: this command starts %s there without checking its rig, or its size can't be told. A "
+			"download or copy loads the disk past the rig's 50 MB/s with no CPU load, so `# rig: skip` does not excuse it.\n"
+			"Check the rig in the same command: `ssh %s '%s' | grep '^rig free' && <this command>` (held: wait, and say who "
+			"holds it), or run the download inside a rig job there (%s). If it is small or can go slowly, cap it: curl "
+			"`--max-filesize 90M` or `--limit-rate 20M`, wget `--limit-rate=20M`, rsync `--bwlimit=20M`, scp `-l 160000`."
+			% (host, why, host, status, "a .ps1 that starts with rig_guard.ps1" if windows else
+				"`~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <download>`"))
+	elif host is not None and "on a Windows lab PC" in why:
 		text = ("The rig lock on %s: %s. Its rig.py counts any python.exe outside a job as GPU use, so python there "
 			"(-c, -m, a script, pip) runs only inside a rig job: a .ps1 whose first line is "
 			"`. C:\\campy_data\\live\\rig_guard.ps1 @args; if ($null -ne $RigExit) { exit $RigExit }`, with "
@@ -985,7 +1397,83 @@ CASES = [  # (command, heavy?)
 	("ssh evo-x2 'python3 -c \"import torch; print(torch.__version__)\"'", False),  # Linux: unchanged
 	("ssh jetson 'python3 ~/x/collect_stats.py'", False),
 	("ssh cluster 'python -c \"import torch\"'", False),
+	# a large transfer onto a lab machine: held, marker or not, unless its rig is checked first or it runs in a job there
+	# (the first is the download of 20 December 2026, whose curl wrote 226 MB/s beside another session's run)
+	("ssh evo-x2 'mkdir -p ~/x/img && cd ~/x/img && curl -sSfO https://cloud-images.ubuntu.com/noble/current/SHA256SUMS && "
+		"curl -sSfO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img && grep \" "
+		"\\*\\?noble-server-cloudimg-amd64.img$\" SHA256SUMS | sha256sum -c - && ls -la' # rig: skip a download, no CPU load", True),
+	("ssh evo-x2 'curl -fL -o big.tar.gz https://x.org/big.tar.gz'", True),
+	("ssh evo-x2 'curl -sSLO \"$u\"'", True),  # its size can't be told
+	("ssh evo-x2 'curl -sL https://x.org/n.tar.xz | tar -xJ -C ~/n'", True),
+	("ssh evo-x2 'curl -sL https://x.org/n.iso > n.iso'", True),
+	("ssh evo-x2 'wget -q https://x.org/n.deb'", True),
+	("ssh evo-x2 'time docker pull ubuntu:22.04 2>&1 | tail -3'  # rig: skip a pull", True),
+	("ssh evo-x2 'setsid -f bash -c \"curl -fsSL https://x.org/n.iso | tee n.iso | sha256sum > n.sha\"'", True),
+	("ssh evo-x2 'for f in a b; do nohup curl -fsSO https://x.org/$f.whl; done' # rig: skip", True),
+	("ssh evo-x2 'bash -s' <<'EOF'\nset -e\ncurl -fO https://x.org/a.zip\nEOF", True),
+	("cat <<'EOF' | ssh vm-oline \"powershell -NoProfile -Command -\" 2>&1 | tail\nInvoke-WebRequest https://x.org/n.zip "
+		"-OutFile \"$d\\n.zip\"\nEOF", True),
+	("ssh vm-oline 'curl.exe -s -m 600 -o C:\\x\\chrome.dll http://10.0.0.1:8765/chrome.dll'", True),
+	("ssh chronicrecord 'powershell -NoProfile -Command \"Invoke-WebRequest https://x.org/n.zip -OutFile n.zip\"'", True),
+	("ssh evo-x2 'scp -q jetson:~/x/big.tar .'", True),
+	("ssh evo-x2 'gh run download 123 -R o/r'", True),
+	# pushed from one machine onto another: the rig that counts is the one it lands on
+	("ssh jetson 'scp -q ~/x/big.tar evo-x2:'", True),
+	("ssh jetson 'rsync -a ~/data/ evo-x2:data/'  # rig: skip a copy", True),
+	("ssh cluster 'scp out.tar evo-x2:~/x/'", True),
+	("ssh jetson '~/sleap-bench/rig.sh run --log-dir x me cp -- scp big.tar evo-x2:'", True),
+	("ssh jetson '~/sleap-bench/rig.sh status | grep \"^rig free\" && scp big.tar evo-x2:'", True),
+	("GATE && ssh jetson 'scp big.tar evo-x2:'", False),
+	("ssh jetson \"ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free' && docker pull x\"", True),
+	("ssh jetson \"ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free' && scp big.tar evo-x2:\"", False),
+	("ssh jetson 'scp out.json evo-x2:; scp -l 160000 big.tar evo-x2:; scp big.tar cluster:; cp big.tar /mnt/x/'", False),
+	# the rig checked first, in the same command
+	("GATE && ssh evo-x2 'curl -fO https://x.org/a.img'", False),
+	("GATE && ssh evo-x2 'curl -fO https://x.org/a.img'  # rig: skip a download", False),
+	("if GATE; then ssh evo-x2 'docker pull x'; fi", False),
+	("GATE || { echo held; exit 1; }\nssh evo-x2 'docker pull x'", False),
+	("until GATE; do sleep 60; done; ssh evo-x2 'docker pull x'", False),
+	("while ! GATE; do sleep 60; done\nssh evo-x2 'docker pull x'", False),
+	("if ! GATE; then echo held; exit 75; fi\nssh evo-x2 'docker pull x'", False),
+	("ssh evo-x2 '~/sleap-bench/rig.sh status 2>&1 | grep -q \"^rig free\" && cd ~/x && curl -fO https://x.org/a.img'", False),
+	("ssh evo-x2 '~/sleap-bench/rig.sh status | grep \"rig free\" || exit 1; curl -fO https://x.org/a.img'", False),
+	("ssh chronicrecord 'powershell -NoProfile -Command \"& $env:RIG_PYTHON C:\\campy_data\\live\\rig.py status\"' | "
+		"grep '^rig free' && ssh chronicrecord 'curl.exe -s -o C:\\x\\a.zip https://x.org/a.zip'", False),
+	# a check that does not stop it, or of another machine
+	("GATE; ssh evo-x2 'docker pull x'", True),
+	("GATE || echo held; ssh evo-x2 'docker pull x'", True),
+	("! GATE && ssh evo-x2 'docker pull x'", True),
+	("if ! GATE; then echo held; fi; ssh evo-x2 'docker pull x'", True),
+	("GATE && ssh jetson 'docker pull x'", True),
+	("GATE && true; ssh evo-x2 'docker pull x'", True),
+	("ssh evo-x2 '~/sleap-bench/rig.sh status' && ssh evo-x2 'docker pull x'", True),  # status exits 0 when held
+	("ssh evo-x2 '~/sleap-bench/rig.sh status | grep free && docker pull x'", True),  # its device lines say free too
+	("ssh evo-x2 '~/sleap-bench/rig.sh status | grep -v \"rig free\" && docker pull x'", True),
+	("ssh evo-x2 '~/sleap-bench/rig.sh status; docker pull x'", True),
+	# inside a rig job there; this Mac's own lock is not that
+	("ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir x me dl -- curl -fO https://x.org/a.img'", False),
+	("ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir x me dl -- bash -c \"curl -fO https://x.org/a.img\"'", False),
+	("ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir x me t -- true; curl -fO https://x.org/a.img'", True),
+	("~/sleap-bench/rig.sh run --log-dir x me dl -- ssh evo-x2 'curl -fO https://x.org/a.img'", True),
+	# small, capped or not onto a lab machine's disk
+	("ssh evo-x2 'curl -s https://pypi.org/pypi/x/json | python3 -c \"import json,sys\"'", False),
+	("ssh evo-x2 'curl -s -o /dev/null -w \"%{http_code}\\n\" http://127.0.0.1:6082/'", False),
+	("ssh vm-oline 'curl.exe -s -m 60 -o NUL -w \"%{speed_download}\" https://x.org/1GB.zip'", False),
+	("ssh evo-x2 'curl -sIL https://x.org/a.img | grep -i content-length'", False),
+	("ssh evo-x2 'curl -LsSf https://astral.sh/uv/install.sh | sh'", False),
+	("ssh jetson 'curl -sL https://x.org/SpikeGLX/ -o /tmp/home.html; curl -fsSO https://x.org/$T/SHA256SUMS'", False),
+	("ssh evo-x2 'curl -fsS --limit-rate 15M -O https://x.org/a.deb; wget --limit-rate=20m https://x.org/b.deb'", False),
+	("ssh evo-x2 'curl -fsSL --limit-rate 25M https://x.org/a.iso | tee a.iso | sha256sum'", False),
+	("ssh evo-x2 'curl -s -X PUT -d \"{}\" localhost:37497/api/processors/add > ~/out/add.json'", False),
+	("ssh evo-x2 'curl -fsS --limit-rate 200M -O https://x.org/a.deb'", True),
+	("ssh evo-x2 'curl -fL --max-filesize 50M -o a.tgz https://x.org/a.tgz'", False),
+	("ssh evo-x2 'which curl wget; ls big.img; docker ps; echo docker pull x'", False),
+	("curl -fLO https://x.org/a.img; scp evo-x2:~/x/big.img .; rsync -a evo-x2:~/x/ ./x/", False),  # to this Mac
+	("ssh cluster 'curl -fO https://x.org/a.img'; scp evo-x2:big.img cluster:~/x/", False),  # a cluster's queue is Slurm's
+	("scp $B/new.tgz evo-x2:~/x/", False),  # a local file that can't be read here: let through
 ]
+FREE = "ssh evo-x2 '~/sleap-bench/rig.sh status' | grep '^rig free'"  # the check a refusal asks for
+CASES = [(c.replace("GATE", FREE), h) for c, h in CASES]
 
 def file_cases():
 	"""Cases that need copies of scripts in a scratchpad: (files, command, heavy?)."""
@@ -1066,6 +1554,26 @@ def file_cases():
 		(luc, "(cd %(root)s/luc && node tests/test-x.mjs)  # rig: skip", True, None),
 		(luc, "node tests/test-x.mjs 2>&1 | tail -20  # rig: skip", True, "luc"),
 		(luc, "bash -lc 'node tests/e2e/run-unit-tests.mjs'  # rig: skip", True, "luc"),
+		# copies onto a lab machine, by their size (a number: a file of that many MB), and scripts that download
+		({"big.img": 120}, "scp -q big.img evo-x2:~/x/", True),
+		({"big.img": 120}, "scp -q big.img evo-x2:~/x/  # rig: skip a copy, no CPU load", True),
+		({"big.img": 120}, "B=%(root)s; scp -o BatchMode=yes $B/*.img evo-x2:~/x/", True),
+		({"d/a.bin": 60, "d/b.bin": 60}, "rsync -a --delete d/ evo-x2:~/d/", True),
+		({"d/a.bin": 60, "d/b.bin": 60}, "scp -r d evo-x2:~/", True),
+		({"d/a.bin": 60, "d/.git/b.bin": 60}, "rsync -a --exclude .git --exclude='*.log' d/ evo-x2:~/d/", False),
+		({"big.img": 120}, "rsync -an big.img evo-x2:~/x/; rsync --bwlimit=20M big.img evo-x2:~/; scp -l 160000 big.img evo-x2:",
+			False),
+		({"big.img": 120}, "scp -q big.img cluster:~/x/; scp evo-x2:~/x/a.img .", False),
+		({"big.img": 120}, "ssh evo-x2 'cat > big.img' < big.img", True),
+		({"big.img": 120}, "GATE && scp -q big.img evo-x2:~/x/".replace("GATE", FREE), False),
+		({"big.img": 120}, "GATE && for f in *.img; do scp -q $f big.img evo-x2:~/x/; done".replace("GATE", FREE), False),
+		({"big.img": 120}, "~/sleap-bench/rig.sh run --log-dir l me t -- scp -q big.img evo-x2:~/x/", True),
+		({"mid.tgz": 60, "run.sh": "echo hi\n"}, "scp -q mid.tgz run.sh evo-x2:~/x/", False),
+		({"get.sh": "#!/bin/bash\ncurl -fO https://x.org/a.img\n"}, "ssh evo-x2 'bash ~/x/get.sh'  # rig: skip", True),
+		({"get.sh": "#!/bin/bash\n. ~/sleap-bench/rig_guard.sh \"$@\"\ncurl -fO https://x.org/a.img\n"},
+			"ssh evo-x2 'bash ~/x/get.sh'", False),
+		({"get.sh": "#!/bin/bash\ncurl -fO https://x.org/a.img\n"},
+			"ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir x me dl -- bash ~/x/get.sh'", False),
 	]
 
 def self_test():
@@ -1085,7 +1593,10 @@ def self_test():
 				p = os.path.join(root, rel)
 				os.makedirs(os.path.dirname(p), exist_ok=True)
 				with open(p, "w") as f:
-					f.write(text)
+					if isinstance(text, str):
+						f.write(text)
+					else:
+						f.truncate(text * 10**6)  # a sparse file: its size only
 			cmd = c % {"root": root.replace("\\", "/")} if "%(root)s" in c else c  # a shell line: / even on Windows
 			ctx = Ctx(cwd=os.path.join(root, where) if where else os.path.join(root, "w") if "bash -s" in c else root,
 				search=[root])
