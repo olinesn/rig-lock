@@ -1,6 +1,6 @@
 """scripts/compare-versions.py: two versions of rig.py look at the same moments, each by its own code and its own rule."""
 
-import os, re, shutil, subprocess, sys
+import importlib.util, os, re, shutil, subprocess, sys, types
 
 import pytest
 
@@ -73,6 +73,41 @@ def test_a_moment_only_one_version_measured_counts_for_neither(changed, order):
 	assert r.returncode == 0, r.stderr
 	looks = [int(re.search(r"\): (\d+) looks", line).group(1)) for line in r.stdout.splitlines()]
 	assert len(looks) == 2 and looks[0] == looks[1] >= 2, r.stdout
+
+
+def test_a_slow_look_is_not_followed_by_one_too_soon(monkeypatch, capsys):
+	# On simulated time: the first version's looks take 0.6 s and 0 s in turn, with 0.5 s between looks. Straight after a slow
+	# one, the second version would look again 0.05 s after its last, which measures no load (rig.py's MIN_LOOK, 0.2 s)
+	spec = importlib.util.spec_from_file_location("compare_versions", SCRIPT)
+	script = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(script)
+	clock, missed, counted = [0.0], [], []
+
+	class Side:
+		def __init__(self, folder, args):
+			self.folder, self.last, self.looks = folder, None, 0
+			self.rig = types.SimpleNamespace(version=lambda folder: folder)
+
+		def look(self):
+			now, last, self.last = clock[0], self.last, clock[0]
+			clock[0] += 0.05 if self.folder == "second" else 0.6 * (self.looks % 2 == 0)
+			self.looks += 1
+			if last is not None and now - last < 0.2:
+				missed.append((self.folder, now))
+			return "load" if last is not None and now - last >= 0.2 else None
+
+		def add(self, load):
+			counted.append(self.folder)
+
+		def text(self):
+			return ""
+	monkeypatch.setattr(script, "Side", Side)
+	monkeypatch.setattr(script.time, "monotonic", lambda: clock[0])
+	monkeypatch.setattr(script.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+	monkeypatch.setattr(sys, "argv", [SCRIPT, "first", "second", "--seconds", "10", "--every", "0.5"])
+	script.main()
+	assert not missed, "too soon after the last: %s" % missed
+	assert counted.count("first") == counted.count("second") >= 10
 
 
 INSIDE = '''
