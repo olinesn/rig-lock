@@ -150,15 +150,31 @@ def lib():
 			_lib["proc"] = _lib["c"] = None
 	return (_lib["proc"], _lib["c"]) if _lib["proc"] else None
 
-def disk_io(pid):
-	"""The bytes pid has read from and written to disk (a running count), or None if it can't be read."""
+class Timebase(ctypes.Structure):
+	_fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+def tick():
+	"""Seconds in one unit of the kernel's own time (1/24,000,000 on Apple silicon, 1e-9 on Intel)."""
+	if "tick" not in _lib:
+		base = Timebase()
+		_lib["c"].mach_timebase_info(ctypes.byref(base))
+		_lib["tick"] = base.numer / base.denom / 1e9 if base.denom else 1e-9
+	return _lib["tick"]
+
+def usage(pid):
+	"""(the bytes pid has read from and written to disk, the CPU s of its children that have ended), running counts;
+	(None, None) if they can't be read (another user's process)."""
 	libs = lib()
 	if not libs:
-		return None
+		return None, None
 	ru = RUsageInfoV2()
 	if libs[0].proc_pid_rusage(pid, RUSAGE_INFO_V2, ctypes.byref(ru)) != 0:
-		return None
-	return ru.ri_diskio_bytesread + ru.ri_diskio_byteswritten
+		return None, None
+	return ru.ri_diskio_bytesread + ru.ri_diskio_byteswritten, (ru.ri_child_user_time + ru.ri_child_system_time) * tick()
+
+def disk_io(pid):
+	"""The bytes pid has read from and written to disk (a running count), or None if it can't be read."""
+	return usage(pid)[0]
 
 _vnode = ctypes.create_string_buffer(VNODE_PATH_SIZE)
 

@@ -21,7 +21,8 @@ Ephys) runs, and nothing else loads the CPU or the disk; then it runs cmd.
 Every 2 s while it runs, anything outside the job that uses one of those, or a
 CPU or disk load outside the job above --cpu cores or --io MB/s, is logged to
 <tag>.rig.log, whose last line says RIG_CLEAN, RIG_CLEAN_BACKGROUND or
-RIG_CONTAMINATED. One look at a device user contaminates
+RIG_CONTAMINATED, or RIG_UNSURE when nvidia-smi kept failing, so that nobody
+knows who used the GPU. One look at a device user contaminates
 a run; load has to last (--load-looks looks in a row, 2, or more than
 --load-share of the run's looks, 0.2), and a machine's known background load
 (RIG_ROOT/background.json: an IT security agent, each program with a CPU and
@@ -45,6 +46,8 @@ step runs slower then, though the verdict stays the same.
 
 On Linux (every process the user can see; other users' processes show only their CPU use):
   gpu      /dev/kfd                 GPU compute (ROCm: torch, sleap-nn)
+           /dev/nvidia<N>, /dev/nvidia-uvm   an NVIDIA card (CUDA, drawing, encoding); and a CUDA
+                                    program of any user's that nvidia-smi lists
            /dev/nvgpu/*, /dev/nvhost-*gpu   a Jetson's integrated GPU (CUDA on an AGX Orin)
   encoder  /dev/dri/renderD*        VA-API encoding (campy's ffmpegs); ROCm opens it too, and
                                     CUDA on a Jetson
@@ -247,6 +250,7 @@ ROOT = os.path.expanduser(os.environ.get("RIG_ROOT", r"C:\campy_data\live" if WI
 LOCK = os.path.join(ROOT, ".rig.lock")
 INFO = os.path.join(ROOT, "RIG_BUSY")
 PERIOD = float(os.environ.get("RIG_PERIOD", 2.0))  # s between looks
+LAST_LOOK = min(0.5, PERIOD)  # s: the last look, as the job ends, covers at least this much
 # Other files to watch as one of the kinds, e.g. RIG_EXTRA="trigger=/dev/ttyS0,gpu=/dev/nvidia0"
 # (on Windows, NT device names: RIG_EXTRA="trigger=\Device\Serial0")
 EXTRA = dict(reversed(kv.split("=", 1)) for kv in os.environ.get("RIG_EXTRA", "").split(",") if "=" in kv)
@@ -275,6 +279,8 @@ EPHYS_NAMES = [s.strip().lower() for s in os.environ.get("RIG_EPHYS_NAMES", "spi
 DESKTOP = {"gnome-shell", "Xwayland", "Xorg", "Xvnc", "mutter", "kwin_wayland", "kwin_x11", "plasmashell",
 	"sway", "weston", "Hyprland", "xfwm4", "TeamViewer", "gsd-xsettings", "mutter-x11-frames"[:15],
 	"xdg-desktop-portal-gnome"[:15], "gnome-software", "gnome-initial-setup"[:15], "labwc", "wayfire"}
+# Programs that open an NVIDIA card's files only to read its state (Linux, by comm)
+GPU_MONITORS = {"nvidia-smi", "nvtop", "nvidia-persistenced"[:15], "nv-hostengine", "dcgm-exporter"}
 FLIR_VENDOR = "1e10"
 HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no console flashing up for nvidia-smi
@@ -308,7 +314,9 @@ def say(text):
 def device_kind(path, cameras):
 	if path in EXTRA:
 		return EXTRA[path]
-	if path == "/dev/kfd":
+	# An NVIDIA card: CUDA, and a program that draws or encodes with NVIDIA's driver, opens /dev/nvidia<N>; CUDA
+	# /dev/nvidia-uvm too. Not /dev/nvidiactl: programs that only ask about the card open it (GPU_MONITORS)
+	if path == "/dev/kfd" or re.match(r"/dev/nvidia(\d+|-uvm)$", path):
 		return "gpu"
 	# A Jetson (AGX Orin, JetPack 7.2): CUDA opens /dev/nvgpu/igpu0/ctrl (and /dev/nvmap, renderD128);
 	# the GPU's other nodes are /dev/nvhost-*-gpu. The video encoder is /dev/v4l2-nvenc, which
@@ -371,8 +379,10 @@ class Proc:
 	# in, for a run holding another GPU (Watch). Read both with getattr: they are set only where known
 	# ctr (Linux): what it is to the container engines (container_of); client (Linux): a docker, podman or compose
 	# client's command line (its words), else None. Also read with getattr
+	# kids: the CPU s of its children that have ended and that it waited for, theirs included (a running count; Linux,
+	# and macOS for this user's own), or None; brief: the cores of its load that were such children's (Watch.sample)
 	__slots__ = ("pid", "ppid", "sid", "start", "cpu", "io", "kinds", "cmd", "job", "user", "exe", "unsure", "gpus", "partner",
-		"ctr", "client")
+		"ctr", "client", "kids", "brief")
 
 def read_proc(pid, cameras):
 	"""A Proc for pid, or None if it is gone or a kernel thread (Linux)."""
@@ -385,7 +395,7 @@ def read_proc(pid, cameras):
 		return None
 	fields = stat[stat.rindex(")") + 2:].split()
 	p.ppid, p.sid = int(fields[1]), int(fields[3])
-	p.cpu = (int(fields[11]) + int(fields[12])) / HZ
+	p.cpu, p.kids = (int(fields[11]) + int(fields[12])) / HZ, (int(fields[13]) + int(fields[14])) / HZ
 	p.start = int(fields[19])
 	if pid == 2 or p.ppid == 2 or fields[0] == "Z":  # kernel threads; zombies have ended
 		return None
@@ -421,6 +431,8 @@ def read_proc(pid, cameras):
 			continue
 		if k:
 			p.kinds.add(k)
+	if comm in GPU_MONITORS:
+		p.kinds.discard("gpu")
 	if "camera" not in p.kinds:
 		try:
 			with open("/proc/%d/maps" % pid) as f:
@@ -465,7 +477,7 @@ def scan_macos():
 				argv, env = info[:2]
 				p.cmd = " ".join(" ".join(argv).split()) or exe
 				p.job = rig_macos.job_of(env)
-			p.io = rig_macos.disk_io(pid)
+			p.io, p.kids = rig_macos.usage(pid)
 		name = rig_macos.program_name(exe)
 		if rig_macos.matches(name, EPHYS_NAMES) or (argv and rig_macos.matches(rig_macos.program_name(argv[0]), EPHYS_NAMES)):
 			p.kinds.add("ephys")  # a Windows program under Wine: its process is Wine's, its first word the program
@@ -487,8 +499,10 @@ def scan_macos():
 
 def scan(own=(), gpus=False):
 	"""{pid: Proc} for every process. own: pids known to be the job's (Windows looks less at them). gpus: also
-	which GPU each process runs CUDA on (Proc.gpus), from nvidia-smi; on Windows always (it asks anyway), on
-	Linux and macOS only when asked (a run holding one GPU), and there a process nvidia-smi lists uses the GPU."""
+	which GPU each process runs CUDA on (Proc.gpus), from nvidia-smi; on Windows and Linux always (on Linux it also
+	sees other users' programs, whose open files are hidden), on macOS only when asked (a run holding one GPU). On
+	Linux and macOS a process nvidia-smi lists uses the GPU."""
+	SMI_FAILED[0] = None
 	if MACOS:
 		procs = scan_macos()
 	elif WINDOWS:
@@ -511,7 +525,7 @@ def scan(own=(), gpus=False):
 				p = read_proc(int(name), cameras)
 				if p:
 					procs[p.pid] = p
-	if gpus and NVSMI:
+	if (gpus or LINUX) and NVSMI:
 		_, placed = gpu_snapshot()
 		for pid, where in placed.items():
 			p = procs.get(pid)
@@ -650,14 +664,24 @@ THROTTLE = ((0x1, "Idle"), (0x2, "Applications Clocks Setting"), (0x4, "SW Power
 CLOCK_QUERIES = ["index,clocks.sm,clocks_throttle_reasons.active,pstate",
 	"index,clocks.sm,clocks_event_reasons.active,pstate", "index,clocks.sm,pstate"]
 
-def nvsmi(*args):
+def nvsmi(*args, failed=None):
+	"""nvidia-smi's output, None without it or when it fails. failed: a list whose [0] then says how it failed, except
+	when it says there is no NVIDIA GPU to use: none found (exit 6), or its driver isn't running (9)."""
 	if not NVSMI:
 		return None
 	try:
 		r = subprocess.run([NVSMI] + list(args), capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW)
-	except (OSError, subprocess.SubprocessError):
+	except (OSError, subprocess.SubprocessError) as e:
+		if failed is not None:
+			failed[0] = "it gave no answer in 10 s" if isinstance(e, subprocess.TimeoutExpired) else str(e)
 		return None
+	if r.returncode not in (0, 6, 9) and failed is not None:
+		failed[0] = " ".join(("exit %d: %s" % (r.returncode, (r.stdout + r.stderr).strip()[:120])).split())
 	return r.stdout if r.returncode == 0 else None
+
+# [how nvidia-smi failed at the last scan, so that nobody knows who used the NVIDIA GPU then, or None]: never taken
+# for an unused GPU (Watch.sample, wait_quiet, finish)
+SMI_FAILED = [None]
 
 def parse_gpu_processes(text):
 	"""{pid: type} from nvidia-smi -q -d PIDS; type C (compute: CUDA), G (graphics) or C+G."""
@@ -726,8 +750,9 @@ def parse_gpu_placement(text, gpus=()):
 	return out
 
 def gpu_snapshot():
-	"""({pid: type}, {pid: {GPU index}}) from one nvidia-smi -q -d PIDS ({} and {} without nvidia-smi)."""
-	text = nvsmi("-q", "-d", "PIDS")
+	"""({pid: type}, {pid: {GPU index}}) from one nvidia-smi -q -d PIDS ({} and {} without nvidia-smi, or when it fails:
+	then SMI_FAILED says how)."""
+	text = nvsmi("-q", "-d", "PIDS", failed=SMI_FAILED)
 	return parse_gpu_processes(text), parse_gpu_placement(text, gpu_list() if text else ())
 
 def number(s, base=10):
@@ -1790,6 +1815,18 @@ def container_tag(p):
 	return " [%s]" % ("container engine" if key[0] == "engine" else "docker build step" if key[0] == "build" else
 		"%s container %s" % (key[0], key[1][:12]))
 
+# s after the last look before the load can be measured again (half a PERIOD if that is less): CPU time comes in steps of
+# 1/100 s, so a look 0.04 s after the last took a program on one core for 2.7
+MIN_LOOK = 0.2
+UNSEEN_CPU = 0.25  # cores (Windows): less than this that no program seen used is interrupts, and rig.py's own nvidia-smi
+
+def nobody(text):
+	"""A Proc for load that belongs to no process seen."""
+	p = Proc()
+	p.pid, p.ppid, p.sid, p.start, p.cpu, p.io = 0, 0, None, 0, 0.0, None
+	p.kinds, p.cmd, p.job, p.user = set(), text, None, None
+	return p
+
 class Watch:
 	"""Which processes are outside the job, and the CPU and disk they use. gpu: the GPU a run holding one GPU
 	holds; partners: a function giving the runs holding other GPUs (gpu_holders()), whose jobs are not outside.
@@ -1802,7 +1839,12 @@ class Watch:
 		self.allow = set(allow)  # kinds neither waited for nor counted (--allow): only noted, in self.allowed
 		self.allowed = []  # outside the job at the last sample, using only allowed kinds
 		self.me = {os.getpid()}
-		self.prev, self.prev_t, self.prev_disk = {}, None, None
+		self.prev, self.prev_t, self.prev_disk = {}, None, None  # prev: {(pid, start): (CPU s, bytes, kids, ppid)}
+		self.newest = None  # the latest start at the last look: a process started since is new
+		self.owed, self.mute = {}, set()  # children that have ended (ended_children)
+		self.prev_cpu = None  # Windows: (all of Windows' CPU s, the job's), at the last look
+		self.unseen = None  # how nvidia-smi failed at the last look, so nobody knows who used the GPU, or None
+		self.others = {}  # {(pid, start): (Proc, cores)}: programs of another run's job still at work, at the last look
 		self.desktops = {}  # (pid, start): Proc, every desktop up at the last sample but the job's own
 		self.ancestors = set()
 		self.own_pids = set()
@@ -1855,16 +1897,81 @@ class Watch:
 		first = self.pending.get((p.pid, p.start), (p, t))[1]
 		return t - first < MARK_WAIT and filetime_now() - p.start < MARK_WAIT * 1e7
 
+	def ended_children(self, procs):
+		"""{(pid, start): [CPU s, bytes]} to take off what a process's count of its ended children grew by since the
+		last look. The kernel adds an ended child's whole use to the parent that waited for it (Linux: CPU and disk;
+		macOS: CPU), so a program too short-lived to be seen at two looks shows there. But a child that was seen
+		was counted while it ran: that part is owed (self.owed, until its parent has waited for it), so it doesn't
+		count twice. When its parent ended too, another ancestor or init got it: it is taken off every ancestor still
+		there, for this look. The last moments of the job's own process never count against a parent outside the
+		job (self.mute: a held pid's shell)."""
+		at, once = {key[0]: key for key in self.prev}, {}
+		now = {(p.pid, p.start) for p in procs.values()}
+		for key in [k for k in self.owed if k not in now]:
+			del self.owed[key]
+		self.mute &= now
+		for key, (cpu, io, kids, ppid) in self.prev.items():
+			if key in now:
+				continue
+			up, waited = at.get(ppid), True
+			for _ in range(64):
+				if up is None:
+					break
+				if up in now:
+					o = (self.owed if waited else once).setdefault(up, [0.0, 0.0])
+					o[0], o[1] = o[0] + cpu + (kids or 0.0), o[1] + (io or 0)
+					if key[0] in self.own_pids:
+						self.mute.add(up)
+					if waited:
+						break
+				up, waited = at.get(self.prev[up][3]), False
+		return once
+
+	def used(self, p, once):
+		"""(CPU s, bytes, the CPU s of them that were children's that have ended) p used since the last look."""
+		key, kids = (p.pid, p.start), getattr(p, "kids", None)
+		if key not in self.prev:  # started since: all it used. Or missed at the last look: unknown, so nothing
+			if self.newest is None or p.start < self.newest:
+				return 0.0, 0.0, 0.0
+			return p.cpu + (kids or 0.0), p.io or 0, kids or 0.0
+		cpu, io, before, _ = self.prev[key]
+		io = max(0, p.io - io) if p.io is not None and io is not None else 0
+		ended = max(0.0, kids - before) if kids is not None and before is not None else 0.0
+		if key in self.mute and ended:
+			self.mute.discard(key)
+			self.owed.pop(key, None)
+			return p.cpu - cpu, 0, 0.0
+		owed, now = self.owed.get(key), once.get(key, (0.0, 0.0))
+		if owed:
+			paid = min(owed[0], ended), min(owed[1], io) if LINUX else 0
+			owed[0], owed[1] = owed[0] - paid[0], owed[1] - paid[1]
+			ended, io = ended - paid[0], io - paid[1]
+		ended = max(0.0, ended - now[0])
+		return p.cpu - cpu + ended, max(0, io - now[1]) if LINUX else io, ended
+
+	def windows_cpu(self):
+		"""Windows: (all of Windows' CPU s, the job's), both with the programs that have ended; None where the job's
+		isn't known (a held pid, no job object, a job on another GPU beside it)."""
+		if not WINDOWS or (self.partners and self.partners()):
+			return None
+		job = JOBS.get(self.job)
+		if job is None and (self.job or self.root_pid):
+			return None
+		busy, own = rig_windows.cpu_busy(), job.cpu() if job else 0.0
+		return None if busy is None or own is None else (busy, own)
+
 	def sample(self):
 		"""(foreign device users, foreign load) now: [(Proc, kinds)], (cores, MB/s, [(cores, MB/s, Proc)],
-		MB/s all disks moved or None)."""
+		MB/s all disks moved or None). The load is None at the first look, and at one too soon after the last to
+		measure it (MIN_LOOK): the next one covers that time too."""
 		holders = self.partners() if self.partners else []
 		if self.reap is not None:  # what rig.py adopted from the job (become_subreaper) and has ended
 			reap_orphans(self.reap)
 		# Windows' monotonic() ticks every 15.6 ms
 		t = time.perf_counter()
 		procs = scan(self.own_pids, gpus=True) if self.gpu is not None or holders else scan(self.own_pids)
-		disk = disk_bytes()
+		self.unseen = SMI_FAILED[0]
+		disk, all_cpu = disk_bytes(), self.windows_cpu()
 		users, load, cpu, io, own_io = [], [], 0.0, 0.0, 0.0
 		sides = Sides(procs, holders) if holders else None
 		off, own_keys, shared, part_cpu, part_io = [], set(), {}, 0.0, 0.0
@@ -1877,19 +1984,20 @@ class Watch:
 		if self.containers:
 			self.containers.look(procs, lambda p: self.own(p, procs), t)
 		unsure = self.containers.unsure if self.containers else (lambda p: False)
-		own, measured = set(), self.prev_t is not None and t > self.prev_t
-		held = {}
+		own, measured = set(), self.prev_t is not None and t > self.prev_t and t - self.prev_t >= min(MIN_LOOK, PERIOD / 2)
+		held, self.others, once, own_cpu = {}, {}, self.ended_children(procs) if measured else {}, 0.0
 		for p in procs.values():
 			if unsure(p):  # in a container whose start's event is still on its way: judged at the next look
 				continue
 			key, c, b = (p.pid, p.start), 0.0, 0.0
-			if measured and key in self.prev:
+			if measured:
 				dt = t - self.prev_t
-				pcpu, pio = self.prev[key]
-				c = (p.cpu - pcpu) / dt
-				b = (p.io - pio) / 1e6 / dt if p.io is not None and pio is not None else 0.0
+				c, b, ended = self.used(p, once)
+				c, b, p.brief = c / dt, b / 1e6 / dt, ended / dt
 			if self.own(p, procs):
 				own.add(p.pid)
+				if p.job is None or p.job != self.job:  # not in the job object (Windows): rig.py and what started it
+					own_cpu += c
 				if p.pid not in self.ancestors:  # what started rig.py (a shell, explorer.exe) is no job's to list
 					own_keys.add(key)
 				own_io += b
@@ -1915,6 +2023,8 @@ class Watch:
 			cpu, io = cpu + c, io + b
 			if c > 0.05 or b > 1:
 				load.append((c, b, p))
+				if p.job and p.job != self.job and p.pid not in self.ancestors:
+					self.others[key] = (p, c)
 		# One held back at the last look that has ended since: another rig.py if it marked itself, else it counts
 		ended = [p for key, (p, first) in self.pending.items()
 			if key not in held and (key[0] not in procs or procs[key[0]].start != key[1])]
@@ -1925,7 +2035,9 @@ class Watch:
 		self.own_pids, self.own_keys, self.off, self.shared = own, own_keys, off, shared
 		# The desktops up, but the job's own: a desktop in the job's container (or one the job started) is the job's
 		self.desktops = {(p.pid, p.start): p for p in procs.values() if "desktop" in p.kinds and p.pid not in own and not unsure(p)}
-		self.prev = {(p.pid, p.start): (p.cpu, p.io) for p in procs.values()}
+		if measured or self.prev_t is None:
+			self.prev = {(p.pid, p.start): (p.cpu, p.io, getattr(p, "kids", None), p.ppid) for p in procs.values()}
+			self.newest = max([p.start for p in procs.values() if p.start is not None], default=None)
 		# Known background (background.json), each entry's processes together: within its ceilings it is
 		# taken out of what is left (rest); above them it stays in, as anything else's load would. Only
 		# processes in load (over 0.05 cores or 1 MB/s) are looked at: the rest of a listed program stays in
@@ -1947,6 +2059,13 @@ class Watch:
 			background.append((e["label"], c, disk_b, ok))
 			if ok:  # taken out of the load: all its CPU, and all its I/O as counted
 				bg_cpu, bg_io = bg_cpu + c, bg_io + b
+		if measured and all_cpu and self.prev_cpu:
+			# Windows doesn't add an ended program's CPU to its parent's, but its own total and the job object's have it:
+			# what neither the job nor any program seen used was by programs too short-lived to be seen
+			c = (all_cpu[0] - self.prev_cpu[0] - all_cpu[1] + self.prev_cpu[1]) / (t - self.prev_t) - own_cpu - cpu
+			if c > UNSEEN_CPU:
+				cpu += c
+				load.append((c, 0.0, nobody("[programs that ended between two looks]")))
 		rest_cpu, rest_io = cpu - bg_cpu, io - bg_io
 		if disks is not None:
 			# What outside programs read and wrote, as far as it reached a disk; and at least what the
@@ -1957,8 +2076,8 @@ class Watch:
 			io = max(min(io, disks), disks - own_io - part_io)
 			rest_io = max(min(rest_io, disks), disks - own_io - part_io - bg_io)
 			part_io = min(part_io, disks)
-		self.prev_disk = disk
-		self.prev_t = t
+		if measured or self.prev_t is None:
+			self.prev_disk, self.prev_t, self.prev_cpu = disk, t, all_cpu
 		load.sort(key=lambda x: -(x[0] + x[1] / 50))
 		return users, Load(cpu, io, load, disks, max(0.0, rest_cpu), max(0.0, rest_io), background,
 			(part_cpu, part_io) if holders else None) if measured else None
@@ -1982,10 +2101,16 @@ def background_text(background):
 	return "; ".join("%s %.1f cores %.0f MB/s%s" % (label, c, b, "" if ok else " ABOVE its ceiling")
 		for label, c, b, ok in background)
 
+def brief_text(p):
+	"""' (0.9 cores of it by programs it started, which have ended)', when that is what a process's load was."""
+	brief = getattr(p, "brief", None) or 0.0
+	return " (%.1f cores of it by programs it started, which have ended)" % brief if brief >= 0.05 else ""
+
 def load_text(load, n=3):
 	cpu, io, top, disks = load[:4]
 	text = "cpu %.1f cores, disk %.0f MB/s%s; %s" % (cpu, io, "" if disks is None else " (all disks %.0f)" % disks, "; ".join(
-		"%d %.1f cores %.0f MB/s %s%s" % (p.pid, c, b, cmdline(p)[:80], container_tag(p)) for c, b, p in top[:n]) or "nothing")
+		"%d %.1f cores %.0f MB/s %s%s%s" % (p.pid, c, b, cmdline(p)[:80], container_tag(p), brief_text(p)) for c, b, p in top[:n])
+		or "nothing")
 	background = getattr(load, "background", None)
 	if background:
 		text += "; background (background.json): %s; the rest: cpu %.1f cores, disk %.0f MB/s" % (
@@ -2708,16 +2833,59 @@ def log_containers(log, ctrs, error=None):
 	elif ctrs and ctrs.rules():
 		log(ctrs.rules())
 
+MEMINFO = os.environ.get("RIG_MEMINFO", "/proc/meminfo")  # another file: tests
+
+def unwritten():
+	"""The MB that programs have written and Linux has yet to put on the disk (Dirty and Writeback); 0 where that isn't
+	known (macOS, Windows)."""
+	data = read_small(MEMINFO) if LINUX else None
+	return sum(int(kb) for kb in re.findall(rb"^(?:Dirty|Writeback):\s+(\d+) kB", data or b"", re.M)) * 1024 / 1e6
+
+def write_out(args, limit=None):
+	"""Linux: what programs wrote earlier (the last run's job, often) is still in memory when they have ended, and goes
+	to the disk up to 30 s later, for no program: on an Ubuntu VM on 28 December 2026 a run that started after one
+	that wrote 4 GB had 800 MB/s beside it for 4 s and ended RIG_CLEAN. So before the job starts, more than --io
+	allows in one look is put on the disk (sync), and waited for: at most 5 minutes, or 10 s with --no-wait, which
+	then exits 75. Whether it had to wait."""
+	limit = args.io * PERIOD if limit is None else limit
+	mb = unwritten()
+	if mb <= limit:
+		return False
+	say("%s %.0f MB written earlier has yet to reach the disk: waiting for it" % (time.strftime("%H:%M:%S"), mb))
+	t0, most = time.monotonic(), 10 if args.no_wait else 300
+	try:
+		sync = subprocess.Popen(["sync"], stdin=subprocess.DEVNULL)
+	except OSError:  # no sync program: Linux writes it by itself within 30 s or so
+		sync = None
+	while unwritten() > limit and (sync is None or sync.poll() is None):
+		if time.monotonic() - t0 > most:
+			if args.no_wait:
+				say("rig in use outside rig.py: the disk is still taking what was written earlier (%.0f MB to go)" % unwritten())
+				sys.exit(75)
+			say("the disk is still taking what was written earlier after %d s (%.0f MB to go): not waited for any longer" % (
+				most, unwritten()))
+			return False
+		time.sleep(0.2)
+	return True
+
 def wait_quiet(w, args):
 	"""Wait until nothing outside w's job uses a device or loads the CPU or disk; exit 75 instead with --no-wait.
 	The rig is ours by then, but something started without rig.py may still be at work."""
 	said = None  # time.monotonic()'s zero is any time: macOS's own Python 3.9 starts it near 0 in each process
+	unseen = written = 0
 	w.sample()
 	while True:
 		time.sleep(PERIOD)
 		users, load = w.sample()
 		if not users and not foreign_load(load, args):
+			if w.unseen and unseen < 3:  # not quiet: not known. Some more looks; if it lasts, the run ends RIG_UNSURE
+				unseen += 1
+				say("%s nvidia-smi fails (%s): who uses the GPU isn't known, looking again" % (time.strftime("%H:%M:%S"), w.unseen))
+				continue
 			if not w.pending:
+				if written < 3 and write_out(args):  # three times: somebody may go on writing
+					written += 1
+					continue  # look again: that took a while
 				return
 			continue  # a python.exe that may be a rig.py yet to mark itself: judged within MARK_WAIT s, --no-wait too
 		if args.no_wait:
@@ -2734,14 +2902,16 @@ def wait_quiet(w, args):
 			if foreign_load(load, args):
 				say("  load: " + load_text(load))
 
-def watch(w, alive, log, args, on_signal, lock, stopper=None):
-	"""Log what is outside the job every PERIOD s until alive() is False; returns the sighting counts.
+def watch(w, alive, log, args, on_signal, lock, stopper=None, ended=lambda: False):
+	"""Log what is outside the job every PERIOD s until alive() is False; returns the sighting counts. ended(), asked
+	every 0.2 s, says at once that the job has ended, so that the last look is at the job's time, not at what came after.
 	With a stopper (an experiment machine), it ends as soon as the stopper says why, its STOP file
 	looked for every 0.2 s. Load outside the job counts as LoadTrack says."""
 	counts = dict.fromkeys(KINDS + ("desktop", "load", "lock") + (("wrong-gpu",) if w.gpu is not None else ()), 0)
 	track = LoadTrack(args, w.background)
 	# A run holding one GPU: the looks at which another GPU's run's job ran beside it, who, and its load at most
 	shared, looks, beside = {"looks": 0, "who": {}, "peak": [0.0, 0.0]}, 0, {}
+	blind, why, others = [], [], {}  # per look, whether nvidia-smi failed; how; and other runs' programs still at work
 	last = {}  # what was logged when, so a process that stays is logged every 30 s, not every 2 s
 	def note(key, text):
 		now = time.monotonic()
@@ -2759,7 +2929,8 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 	cpu = cpu_clock()
 	if cpu:
 		log(cpu_text(cpu))
-	while alive():
+	def look():
+		nonlocal before, looks, beside
 		users, load = w.sample()
 		looks += 1
 		containers()
@@ -2801,20 +2972,37 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 		if not lock.ours():
 			counts["lock"] += 1
 			note(("lock",), "LOCK changed by someone else during the run: %s" % lock.text())
+		blind.append(bool(w.unseen))
+		if w.unseen:
+			why[:] = [w.unseen]
+			note(("unseen",), "GPU NOT SEEN: nvidia-smi fails (%s), so who used the GPU at this look isn't known" % w.unseen)
+		for key, (p, c) in w.others.items():
+			others[key] = (p, max(c, others.get(key, (p, 0.0))[1]))
+			note(("other", p.pid, p.start), "LEFTOVER of another run (job %s), %.1f cores: %s" % (p.job, c, describe(p)))
+		return users
+	while alive():
+		users = look()
 		if on_signal[0]:
 			break
 		if stopper is None:  # a signal (a console closing: seconds to go) ends the wait at once
 			t = time.monotonic() + PERIOD
-			while time.monotonic() < t and not on_signal[0]:
+			while time.monotonic() < t and not on_signal[0] and not ended():
 				time.sleep(0.2)
 			continue
 		if stopper.check(users):
 			break
 		t = time.monotonic() + PERIOD
-		while time.monotonic() < t and not on_signal[0] and not stopper.stop_file():
+		while time.monotonic() < t and not on_signal[0] and not stopper.stop_file() and not ended():
 			time.sleep(0.2)
 		if stopper.why:
 			break
+	# The job has ended: a last look, at what ran beside it since the look before, so that a job shorter than a look
+	# isn't clean for want of one. It waits until LAST_LOOK s after the look before when that is all there was
+	if not on_signal[0] and not (stopper and stopper.why):
+		gap = time.perf_counter() - w.prev_t if w.prev_t is not None else LAST_LOOK
+		if gap >= LAST_LOOK or not track.states:
+			time.sleep(max(0.0, LAST_LOOK - gap))
+			look()
 	# A python.exe held back at the last look (Watch.holds) ran during the run: it is judged before the
 	# verdict, within MARK_WAIT s, so that the run's end exempts nothing. What starts after the end doesn't count
 	held = set(w.pending)
@@ -2836,20 +3024,42 @@ def watch(w, alive, log, args, on_signal, lock, stopper=None):
 		log(cpu_text(end) + " (at the run's end)")
 	counts["cpu"] = cpu_note(cpu, end)
 	counts["load"], counts["background"], counts["loadnotes"] = track.verdict()
+	counts["unseen"] = unseen_note(blind, why, track)
+	counts["others"] = others
 	return counts
+
+def unseen_note(blind, why, track):
+	"""(whether nvidia-smi failed for so long that who used the GPU isn't known, a note for the last line), or None. As
+	load: 2 looks in a row, or over a fifth of them; one that comes back shows a program that was there meanwhile."""
+	n = sum(blind)
+	if not n:
+		return None
+	lasts = track.strict or streak(blind) >= track.need or n > track.share * len(blind)
+	return lasts, "nvidia-smi failed at %d of %d looks (%s)%s" % (n, len(blind), why[0],
+		": who used the GPU isn't known" if lasts else "")
+
+def programs(found, n=3):
+	"""The names of some programs, the most frequent first: 'bash (8), python3 and 2 more'."""
+	names = collections.Counter(os.path.basename((cmdline(p).split() or ["?"])[0]) for p in found).most_common()
+	return ", ".join(name + (" (%d)" % k if k > 1 else "") for name, k in names[:n]) + (
+		" and %d more" % sum(k for _, k in names[n:]) if len(names) > n else "")
 
 def finish(counts, log, aborted=None, stopped=None):
 	"""The run's last line: RIG_CLEAN, RIG_CLEAN_BACKGROUND (clean but for a machine's listed background
 	load, within what background.json allows), RIG_SHARED (a run holding one GPU, clean but for another GPU's
 	run's job beside it: not RIG_CLEAN, as its timings aren't a benchmark's) or RIG_CONTAMINATED; or, for a run stopped before its job
 	ended, RIG_ABORTED with what was seen until then, never RIG_CLEAN; or RIG_STOPPED for one stopped at an
-	experiment machine (stopped says how). Load notes (LoadTrack) give how long and how much."""
+	experiment machine (stopped says how); or RIG_UNSURE where nothing was seen but nvidia-smi failed for long enough
+	that a program on the GPU could have been missed. Load notes (LoadTrack) give how long and how much. Programs the
+	job left running, and those of another run, are named; they change no verdict by themselves."""
 	desktops = counts.pop("desktops", "none")
 	lines, gpu = counts.pop("clocks", ([], ""))
 	too_much = counts.pop("background", False)
 	load_notes = counts.pop("loadnotes", [])
 	shared = counts.pop("shared", None)  # a run holding one GPU: (looks shared, looks, its GPU, who, their peak load)
 	cpu = counts.pop("cpu", None)  # cpu_note: a CPU that couldn't reach its top clock
+	unsure, unseen = counts.pop("unseen", None) or (False, None)
+	left, others = counts.pop("left", None), counts.pop("others", None)
 	for line in lines:
 		log(line)
 	n = sum(counts.values())
@@ -2861,15 +3071,24 @@ def finish(counts, log, aborted=None, stopped=None):
 			" and ".join(shared[3]), shared[0], shared[1], shared[4][0], shared[4][1], shared[2]))
 	elif shared:
 		notes.insert(0, "held GPU %d only; no job on another GPU ran beside it" % shared[2])
+	if others:
+		notes.append("still at work from another run: %s, up to %.1f cores" % (
+			programs([p for p, _ in others.values()]), sum(c for _, c in others.values())))
+	if left:
+		notes.append("the job left running: %s" % programs(left))
+	if unseen:
+		notes.insert(0, unseen)
 	if n:
 		notes.insert(0, "%d sightings: %s" % (n, ", ".join("%s %d" % kv for kv in counts.items())))
-	clean = "clean but for background" if background else "clean"
+	clean = "not known to be clean" if unsure else "clean but for background" if background else "clean"
 	if stopped:
 		log("RIG_STOPPED at the machine by %s (until then: %s)" % (stopped, "; ".join(notes if n or too_much else [clean] + notes)))
 	elif aborted:
 		log("RIG_ABORTED by %s (until then: %s)" % (aborted, "; ".join(notes if n or too_much else [clean] + notes)))
 	elif n or too_much:
 		log("RIG_CONTAMINATED (%s)" % "; ".join(notes))
+	elif unsure:
+		log("RIG_UNSURE (%s)" % "; ".join(notes))
 	elif shared and shared[0]:
 		log("RIG_SHARED (%s)" % "; ".join(notes))
 	elif background:
@@ -3743,7 +3962,7 @@ def cmd_run(args):
 		if adopts:
 			w.reap = {proc.pid} | (ctrs.helpers if ctrs else set())
 		stopper = Stopper(cfg, found, allowed_kinds(args)) if cfg else None
-		counts = watch(w, lambda: proc.poll() is None, log, args, got, lock, stopper)
+		counts = watch(w, lambda: proc.poll() is None, log, args, got, lock, stopper, lambda: proc.poll() is not None)
 		stopped = stopper and stopper.why
 		if stopped:
 			log("STOP: %s; ending the job" % stopped)
@@ -3761,15 +3980,19 @@ def cmd_run(args):
 		code = proc.wait()
 		# Whatever the job left running on a device keeps the rig until it ends (at most 60 s; not
 		# while the console closes, when the job object has ended all of it): its processes, and its containers'
+		# The rest it left running is named: the rig doesn't wait for it, and it may slow the next run
 		def leftovers():
 			procs = scan()
 			inside = ctrs.jobs_container_pids(procs) if ctrs else set()
-			return [p for p in procs.values() if p.kinds and (p.job == job or p.pid in inside)]
+			return [p for p in procs.values() if p.job == job or p.kinds and p.pid in inside]
 		t0 = time.monotonic()
-		while not closing.is_set() and leftovers() and time.monotonic() - t0 < 60:
+		while not closing.is_set() and any(p.kinds for p in leftovers()) and time.monotonic() - t0 < 60:
 			time.sleep(PERIOD)
-		for p in leftovers():
-			log("LEFTOVER still running after the job: %s" % describe(p))
+		left = sorted(leftovers(), key=lambda p: (not p.kinds, -p.cpu))
+		for n, p in enumerate(left):
+			if p.kinds or n < 10:
+				log("LEFTOVER still running after the job: %s" % describe(p))
+		counts["left"] = [p for p in left if p.job == job]  # its containers have lines of their own (CONTAINER)
 		if ctrs:  # what was found since the last look (CONTAINER lines), and the job's containers still running
 			still = ctrs.left_running(scan())
 			for line in ctrs.take_notes(final=True) + still:
@@ -3938,7 +4161,8 @@ def cmd_status(args):
 	else:
 		cams = flir_cameras()
 		jetson = os.path.isdir("/dev/nvgpu")  # a Jetson's integrated GPU (see device_kind)
-		names = {"gpu": "GPU compute (%s)" % ("/dev/nvgpu/*, /dev/nvhost-*gpu" if jetson else "/dev/kfd"),
+		names = {"gpu": "GPU compute (%s)" % ("/dev/nvgpu/*, /dev/nvhost-*gpu" if jetson else
+				"/dev/nvidia<N>, nvidia-smi" if NVSMI else "/dev/kfd"),
 			"encoder": "video encoder (%s)" % ("/dev/v4l2-nvenc, /dev/dri/renderD*" if jetson else "/dev/dri/renderD*"),
 			"camera": "FLIR cameras (%d on USB: %s)" % (len(cams), " ".join(sorted(cams.values())) or "none"),
 			"trigger": "trigger (%s)" % (" ".join(sorted(
@@ -3949,7 +4173,8 @@ def cmd_status(args):
 		if k in UNWATCHED and not (k == "gpu" and holders):  # with GPUs held one at a time, nvidia-smi's
 			print("%-48s %s" % (names[k] + ":", "not watched on macOS"))
 			continue
-		print("%-48s %s" % (names[k] + ":", "free" if not users else ""))
+		unseen = " (nvidia-smi fails, so not known: %s)" % SMI_FAILED[0] if k == "gpu" and SMI_FAILED[0] else ""
+		print("%-48s %s" % (names[k] + ":", ("" if users else "none seen" if unseen else "free") + unseen))
 		for p in users:
 			# the job's: in it (RIG_JOB, its Windows job object), or below the line's pid=. vm-oline's GPU queue writes its
 			# own line, with pid= but no job=, and runs each job in a job object of its own

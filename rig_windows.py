@@ -110,6 +110,7 @@ if os.name == "nt":
 	GetCurrentProcess = api(k32, "GetCurrentProcess", H)
 	GetExitCodeProcess = api(k32, "GetExitCodeProcess", BOOL, H, ctypes.POINTER(DWORD))
 	GetProcessTimes = api(k32, "GetProcessTimes", BOOL, H, PULL, PULL, PULL, PULL)
+	GetSystemTimes = api(k32, "GetSystemTimes", BOOL, PULL, PULL, PULL)
 	DuplicateHandle = api(k32, "DuplicateHandle", BOOL, H, H, H, ctypes.POINTER(H), DWORD, BOOL, DWORD)
 	GetFileType = api(k32, "GetFileType", DWORD, H)
 	CreateToolhelp32Snapshot = api(k32, "CreateToolhelp32Snapshot", H, DWORD, DWORD)
@@ -190,6 +191,14 @@ def process_table():
 		if not step:
 			return out
 		off += step
+
+def cpu_busy():
+	"""The CPU s all of Windows has used (a running count, programs that have ended included), or None. With more than
+	64 logical CPUs Windows may count this program's group of them only: less than all, never more."""
+	idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+	if not GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+		return None
+	return (kernel.value + user.value - idle.value) / 1e7  # the kernel's time holds the idle time
 
 _disk = []  # [(query, counter)], or [None] if Windows has no disk counters
 
@@ -467,6 +476,14 @@ class Job:
 			if ctypes.get_last_error() != 234 or n > 1 << 16:  # ERROR_MORE_DATA
 				return set()
 			n *= 4
+
+	def cpu(self):
+		"""The CPU s of every process there has been in the job, ended ones included (a running count), or None."""
+		buf = ctypes.create_string_buffer(48)
+		if not QueryInformationJobObject(self.h, 1, buf, len(buf), None):  # JobObjectBasicAccountingInformation
+			return None
+		user, kernel = struct.unpack_from("<qq", buf)
+		return (user + kernel) / 1e7
 
 	def terminate(self, code=1):
 		TerminateJobObject(self.h, code)

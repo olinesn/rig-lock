@@ -418,6 +418,7 @@ def test_the_job_starts_with_nothing_big_left_to_write(rig, tmp_path):
 		before = dirty(f.read())
 	if before < 200:
 		pytest.skip("this machine puts writes on the disk at once (%.0f MB to go)" % before)
+	rig.env["RIG_MEMINFO"] = "/proc/meminfo"
 	r = rig("run", "--io", "200", "tester", "after", "--", "sh", "-c", "cat /proc/meminfo > at-start")
 	assert r.returncode == 0, r.stdout + r.stderr
 	assert dirty((tmp_path / "at-start").read_text()) < 100, r.stdout
