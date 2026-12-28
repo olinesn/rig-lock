@@ -76,12 +76,20 @@ def test_short_programs_one_after_another_outside_the_job_are_load(rig, tmp_path
 
 @procs
 def test_the_jobs_own_short_programs_are_not_load(rig, tmp_path):
+	# Two watchers at the same moments, one whose job the programs are and one without a job: whatever else the machine
+	# does, both see it, so it can't decide this (a Mac somebody uses is never under half a core)
 	go = tmp_path / "go"
 	go.write_text("")
-	job = '(sleep 3; rm "$0") & ' + SHORT + "; wait"
-	r = rig("run", "--cpu", "0.4", "tester", "own", "--", "sh", "-c", job, str(go))
-	assert r.returncode == 0, r.stdout + r.stderr
-	assert last(rig.log("own")).startswith("RIG_CLEAN") and "LOAD" not in rig.log("own"), rig.log("own")
+	job = program(rig, ["sh", "-c", SHORT, str(go)])
+	watchers = riglib.Watch(root_pid=job.pid), riglib.Watch()
+	for w in watchers:
+		w.me = set()  # what descends from the watching process is never outside, and here that is this test
+		w.sample()
+	time.sleep(2)
+	own, outside = [sum(c for c, _, p in w.sample()[1][2] if str(go) in riglib.cmdline(p)) for w in watchers]
+	go.unlink()
+	job.wait()
+	assert outside > 0.4 and own == 0, (own, outside)
 
 
 @pytest.fixture
@@ -165,33 +173,25 @@ WINDOWS_SHORT = '@echo off\r\n:again\r\ncmd /c "for /L %%%%j in (1,1,20000) do r
 
 @windows
 def test_windows_counts_programs_too_short_lived_to_be_seen(tmp_path):
+	# Two watchers at the same moments, one whose job the programs are (its job object counts what has ended in it) and
+	# one without a job, for which they are outside: whatever else the machine does, both see it
 	go, bat = tmp_path / "go", tmp_path / "short.bat"
 	bat.write_text(WINDOWS_SHORT % go)
-
-	def load(w):
-		w.sample()
-		time.sleep(2)
-		return w.sample()[1]
-	quiet = load(riglib.Watch())
-	go.write_text("")
-	other = subprocess.Popen(["cmd", "/c", str(bat)], stdout=subprocess.DEVNULL)
-	time.sleep(0.5)
-	busy = load(riglib.Watch())
-	go.unlink()
-	other.wait()
-	assert busy.cpu > quiet.cpu + 0.4, (quiet.cpu, riglib.load_text(busy, 6))
-	assert "programs that ended between two looks" in riglib.load_text(busy, 6)
-	# The same from the job: its job object counts what has ended in it, so none of it is outside
 	go.write_text("")
 	proc = riglib.start_job(["cmd", "/c", str(bat)], dict(os.environ, RIG_JOB="short-job"), print)
 	try:
 		time.sleep(0.5)
-		own = load(riglib.Watch(job="short-job", root_pid=proc.pid))
+		watchers = riglib.Watch(job="short-job", root_pid=proc.pid), riglib.Watch()
+		for w in watchers:
+			w.sample()
+		time.sleep(2)
+		own, outside = [w.sample()[1] for w in watchers]
 	finally:
 		go.unlink()
 		proc.wait()
 		riglib.JOBS.pop("short-job").close()
-	assert own.cpu < busy.cpu - 0.3, (own.cpu, busy.cpu, riglib.load_text(own, 6))
+	assert outside.cpu > own.cpu + 0.4, (riglib.load_text(own, 6), riglib.load_text(outside, 6))
+	assert "programs that ended between two looks" in riglib.load_text(outside, 6)
 
 
 def test_windows_cpu_count_leaves_interrupts_out(monkeypatch):
@@ -268,13 +268,13 @@ def test_the_last_moments_of_a_job_are_looked_at(clock, monkeypatch):
 
 @procs
 def test_the_run_ends_soon_after_its_job(rig):
-	# So that the last look is at the job's time, not at up to a whole look after it
-	rig.env["RIG_PERIOD"] = "4"
-	t = time.monotonic()
-	r = rig("run", "tester", "soon", "--", "sleep", "0.5")
-	took = time.monotonic() - t
+	# So that the last look is at the job's time, not at up to a whole look after it. Real time, since that is what it is
+	# about, but counted from the job's own end, with seconds to spare: it was over 7 s, and is well under 2
+	rig.env["RIG_PERIOD"] = "8"
+	r = rig("run", "tester", "soon", "--", sys.executable, "-c", "import time; time.sleep(0.5); print(time.time())")
+	took = time.time() - float(re.search(r"^(\d+\.\d+)$", r.stdout, re.M).group(1))
 	assert r.returncode == 0 and last(rig.log("soon")).startswith("RIG_CLEAN"), r.stdout + r.stderr
-	assert took < 7.5, took  # 4 s waiting for a quiet look, the job and the last look; it was over 8
+	assert took < 5, took
 
 
 # An NVIDIA card on Linux, and an nvidia-smi that fails
