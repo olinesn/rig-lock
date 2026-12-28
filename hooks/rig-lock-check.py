@@ -1727,7 +1727,7 @@ def tail_since(path, since):
 			lines = f.read().split(b"\n")
 			if take < size:
 				lines = lines[1:]  # cut in two
-			m = next((m for m in (re.search(rb'"timestamp":"([^"]+)"', x) for x in lines) if m), None)
+			m = next((m for m in (re.search(rb'"timestamp":\s*"([^"]+)"', x) for x in lines) if m), None)
 			first = seconds_of(m.group(1).decode("ascii", "replace")) if m else None
 			if take >= size or take >= 1 << 26 or (first is not None and first < since):
 				return lines
@@ -1825,7 +1825,8 @@ def scratchpad_of(data):
 	slug = os.path.basename(os.path.dirname(tp))
 	if not (sid and slug):
 		return None
-	return "/private/tmp/claude-%d/%s/%s/scratchpad" % (os.getuid(), slug, sid)
+	uid = os.getuid() if hasattr(os, "getuid") else 0  # the tests run on Windows too
+	return "/private/tmp/claude-%d/%s/%s/scratchpad" % (uid, slug, sid)
 
 def answer(decision, text):
 	"""Print the hook's answer: deny or ask, with its reason (MODE "warn": only the text, for the session)."""
