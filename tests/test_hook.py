@@ -54,9 +54,9 @@ def test_self_test_passes_every_case():
 	assert r.returncode == 0, r.stdout + r.stderr
 	m = re.search(r"^(\d+) of (\d+) cases right$", r.stdout, re.M)
 	assert m and m.group(1) == m.group(2), r.stdout
-	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 79 for large transfers, 119 for
+	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 79 for large transfers, 121 for
 	# wrappers, scripts and the marker while the rig is held (fewer on Windows, which has no flock)
-	assert int(m.group(2)) >= (368 if sys.platform != "win32" else 334)
+	assert int(m.group(2)) >= (370 if sys.platform != "win32" else 334)
 
 
 def make_luc3d(root):

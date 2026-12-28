@@ -1744,7 +1744,7 @@ def marked_runs(path, since):
 				continue  # a log of what was sent to the API repeats the call, without its time
 			for x in (r.get("message") or {}).get("content") or []:
 				i = x.get("input") if isinstance(x, dict) and x.get("name") == "Bash" else None
-				if i and SKIP.search(i.get("command") or ""):
+				if i and (SKIP.search(i.get("command") or "") or ASK.search(i["command"])):
 					runs[x["id"]] = [seconds_of(r.get("timestamp")), None, i["command"], r.get("cwd")]
 					if i.get("run_in_background"):
 						background.add(x["id"])
@@ -2384,6 +2384,8 @@ def state_cases():
 		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], marked, "deny"),
 		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], ask, "ask"),
 		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], "git status" + light, None),
+		(False, [(300, 200, ask)], ask, "ask"),  # ask-owner while free is the marker: it counts too
+		(False, [(300, 200, ask)], marked, "deny"),
 		(False, [(3000, 900, marked), (1900, 60, marked)], marked, None),  # longer ago
 		(False, [(1860, 130, marked)], marked, "deny"),  # 70 s of it within the half hour
 		(False, [(900, 600, "git log" + light), (300, 200, "sleep 200" + light)], marked, None),  # not runs
