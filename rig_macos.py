@@ -172,6 +172,32 @@ def usage(pid):
 		return None, None
 	return ru.ri_diskio_bytesread + ru.ri_diskio_byteswritten, (ru.ri_child_user_time + ru.ri_child_system_time) * tick()
 
+def has_ended(pid):
+	"""Whether this user's pid has ended and its parent has waited for it (a zombie hasn't been waited for)."""
+	try:
+		os.kill(pid, 0)
+	except ProcessLookupError:
+		return True
+	except PermissionError:
+		pass
+	return False
+
+def settled_usage(pids):
+	"""({pid: usage(pid)}, the pids that have ended) for processes that ps listed a moment ago, such that each program is
+	either still there or in its parent's count of ended children, never both: one that ended in between would count all
+	it ever used at one look. A pass over them takes a few ms, and passes go on until none ended between the one before
+	and the one after (5 more at most): then who is there now wasn't in any count yet, and who has gone is."""
+	def read():
+		found = {pid: usage(pid) for pid in pids}
+		return found, {pid for pid, use in found.items() if use[0] is None and has_ended(pid)}
+	before, now = read(), read()
+	for _ in range(5):
+		after = read()
+		if before[1] == after[1]:
+			break
+		before, now = now, after
+	return now
+
 def disk_io(pid):
 	"""The bytes pid has read from and written to disk (a running count), or None if it can't be read."""
 	return usage(pid)[0]

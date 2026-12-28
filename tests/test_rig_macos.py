@@ -8,7 +8,7 @@ import pytest
 
 LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this repository: the lock files are at its top
 sys.path.insert(0, LOCK_DIR)
-import rig_macos  # noqa: E402
+import rig as riglib, rig_macos  # noqa: E402, E401
 
 mac = pytest.mark.skipif(sys.platform != "darwin", reason="reads macOS itself")
 
@@ -83,3 +83,63 @@ def test_another_users_process_shows_its_cpu_but_not_its_files():
 	rows = {r[0]: r for r in rig_macos.process_table()}
 	assert rows[1][2] == 0 and rows[1][3] is not None  # launchd, root's: ps shows its CPU time
 	assert rig_macos.procargs(1) is None and rig_macos.open_paths(1) == [] and rig_macos.disk_io(1) is None
+
+
+class Machine:
+	"""A made-up Mac on which a shell (600) runs a script (601) that runs a compiler (602), 1 core at work. The compiler, or
+	the compiler and then the script, end at the reading number ends from now: each reading takes a moment."""
+
+	def __init__(self, order, dies):
+		self.order, self.dies, self.ends = order, dies, None
+		self.cpu, self.kids, self.parent = {600: 0.0, 601: 0.5, 602: 40.0}, {600: 0.0, 601: 0.0, 602: 0.0}, {600: 1, 601: 600, 602: 601}
+
+	def reading(self):
+		if self.ends is not None:
+			self.ends -= 1
+			if self.ends == 0:
+				for pid in self.dies:  # its parent waits for it, and gets all that it and its own children used
+					self.kids[self.parent[pid]] += self.cpu.pop(pid) + self.kids.pop(pid)
+
+	def process_table(self):
+		return [(pid, self.parent[pid], os.getuid(), self.cpu[pid], pid, "R", "/bin/p%d" % pid) for pid in self.order if pid in self.cpu]
+
+	def usage(self, pid):
+		self.reading()
+		return (0, self.kids[pid]) if pid in self.cpu else (None, None)
+
+	def kill(self, pid, sig):
+		self.reading()
+		if pid not in self.cpu:
+			raise ProcessLookupError(pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows counts another way")
+@pytest.mark.parametrize("dies", [(602,), (602, 601)], ids=["one", "with-its-parent"])
+@pytest.mark.parametrize("order", [(600, 601, 602), (602, 601, 600)], ids=["parents-first", "parents-last"])
+def test_a_program_that_ends_during_a_look_counts_once(order, dies, monkeypatch):
+	# ps lists it, and a moment later its parent's count of ended children has all it ever used: 41 s of CPU at one look.
+	# On a MacBook on 28 December 2026 a look showed 15.5 cores that way, of 12
+	clock = [0.0]
+	for name, value in (("MACOS", True), ("LINUX", False), ("disk_bytes", lambda: None)):
+		monkeypatch.setattr(riglib, name, value)
+	monkeypatch.setattr(riglib.time, "perf_counter", lambda: clock[0])
+	for name, value in (("getsid", lambda pid: None), ("procargs", lambda pid: None), ("open_paths", lambda pid: [])):
+		monkeypatch.setattr(rig_macos, name, value)
+	wrong = []
+	for ends in range(1, 25):
+		made_up, w, loads = Machine(order, dies), riglib.Watch(), []
+		for name in ("process_table", "usage"):
+			monkeypatch.setattr(rig_macos, name, getattr(made_up, name))
+		monkeypatch.setattr(rig_macos.os, "kill", made_up.kill)
+		w.sample()
+		for look in (1, 2, 3):
+			clock[0] += 1.0
+			if 602 in made_up.cpu:
+				made_up.cpu[602] += 1.0
+			if look == 1:
+				made_up.ends = ends  # with few readings a look, it may be at the next one
+			loads.append(round(w.sample()[1].cpu, 3))
+		used = sum(made_up.cpu.values()) + sum(made_up.kids.values()) - 40.5
+		if max(loads) > 1.001 or abs(sum(loads) - used) > 0.001:
+			wrong.append((ends, loads, used))
+	assert not wrong, "(the reading it ended at, cores at three looks, CPU s used): %s" % wrong

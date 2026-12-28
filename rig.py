@@ -462,8 +462,11 @@ def scan_macos():
 	"""{pid: Proc} for every process on macOS (rig_macos.py): ps for all of them (pid, parent, CPU time,
 	start, program); this user's own also show their open files, disk bytes and environment."""
 	procs, me, args = {}, os.getuid(), {}
-	for pid, ppid, uid, cpu, start, stat, exe in rig_macos.process_table():
-		if pid == 0 or "Z" in stat:  # kernel_task (the kernel, as Linux's kernel threads); zombies have ended
+	# kernel_task is the kernel, as Linux's kernel threads; zombies have ended
+	rows = [row for row in rig_macos.process_table() if row[0] != 0 and "Z" not in row[5]]
+	usage, ended = rig_macos.settled_usage([row[0] for row in rows if row[2] == me])
+	for pid, ppid, uid, cpu, start, _, exe in rows:
+		if pid in ended:
 			continue
 		p = Proc()
 		p.pid, p.ppid, p.start, p.cpu, p.exe = pid, ppid, start or 0, cpu or 0.0, exe
@@ -477,7 +480,7 @@ def scan_macos():
 				argv, env = info[:2]
 				p.cmd = " ".join(" ".join(argv).split()) or exe
 				p.job = rig_macos.job_of(env)
-			p.io, p.kids = rig_macos.usage(pid)
+			p.io, p.kids = usage[pid]
 		name = rig_macos.program_name(exe)
 		if rig_macos.matches(name, EPHYS_NAMES) or (argv and rig_macos.matches(rig_macos.program_name(argv[0]), EPHYS_NAMES)):
 			p.kinds.add("ephys")  # a Windows program under Wine: its process is Wine's, its first word the program
