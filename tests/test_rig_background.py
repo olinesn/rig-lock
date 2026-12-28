@@ -273,8 +273,12 @@ def test_a_listed_program_above_its_ceiling_and_strict(run):
 	for tag, extra in (("over", []), ("strict", ["--strict"])):
 		if tag == "strict":
 			run.background({"processes": [{"name": "bgspin", "cpu": 8, "io": 100000}], "share": 1.0})
-		r = run.popen("--cpu", LIMIT, *extra, "tester", tag, "--", "sleep", "3")
-		time.sleep(1.0)  # the run has started; then the program starts
+		started = run.root / (tag + "-started")
+		r = run.popen("--cpu", LIMIT, *extra, "tester", tag, "--", "sh", "-c", 'touch "$0"; sleep 3', str(started))
+		t = time.monotonic()
+		while not started.exists():  # not a fixed time: on a Mac with 1,000 programs a run takes about a second to start
+			assert time.monotonic() - t < 30, "the job didn't start: the machine was never under %s cores" % LIMIT
+			time.sleep(0.02)
 		for spin in [run.spin(1.5) for _ in range(SPINS)]:
 			spin.wait()
 		assert r.wait(30) == 0

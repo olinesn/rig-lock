@@ -25,6 +25,11 @@ linux = pytest.mark.skipif(not LINUX, reason="Linux's /proc")
 windows = pytest.mark.skipif(not WINDOWS, reason="Windows' own CPU count and job objects")
 procs = pytest.mark.skipif(not sys.platform.startswith(("linux", "darwin")), reason="rig.py reads /proc, or ps and libproc on macOS")
 
+# How many shells start short programs outside a run, against which limit. A Mac somebody uses is seldom under a core or
+# two (a browser, the security agent), so there it takes more of them; elsewhere one does, against 0.4 cores
+CORES = os.cpu_count() or 1
+SHELLS, LIMIT = (1, "0.4") if sys.platform != "darwin" else (6, "3") if CORES >= 8 else (CORES, str(CORES / 2))
+
 # A shell that starts one short program after another, each a small part of a second of pure CPU, until a file is gone
 SHORT = 'while [ -e "$0" ]; do sh -c \'i=0; while [ $i -lt 15000 ]; do i=$((i+1)); done\'; done'
 
@@ -60,15 +65,16 @@ def args(**kw):
 
 @procs
 def test_short_programs_one_after_another_outside_the_job_are_load(rig, tmp_path):
-	# Each ends before the next look, so none is seen twice; together they use most of a core
+	# Each ends before the next look, so none is seen twice; those of one shell use most of a core together
 	go, started = tmp_path / "go", tmp_path / "started"
 	go.write_text("")
-	r = rig.popen(RIG, "run", "--cpu", "0.4", "tester", "short", "--", "sh", "-c", 'touch "$0"; sleep 4', str(started))
+	r = rig.popen(RIG, "run", "--cpu", LIMIT, "tester", "short", "--", "sh", "-c", 'touch "$0"; sleep 4', str(started))
 	until(started.exists, what="the job")
-	other = program(rig, ["sh", "-c", SHORT, str(go)])
+	others = [program(rig, ["sh", "-c", SHORT, str(go)]) for _ in range(SHELLS)]
 	assert r.wait(60) == 0
 	go.unlink()
-	other.wait()
+	for other in others:
+		other.wait()
 	log = rig.log("short")
 	assert last(log).startswith("RIG_CONTAMINATED") and re.search(r"\bload [1-9]", last(log)), log
 	assert "by programs it started, which have ended" in log, log
