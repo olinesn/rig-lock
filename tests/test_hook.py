@@ -56,7 +56,7 @@ def test_self_test_passes_every_case():
 	assert m and m.group(1) == m.group(2), r.stdout
 	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 79 for large transfers, 121 for
 	# wrappers, scripts and the marker while the rig is held (fewer on Windows, which has no flock)
-	assert int(m.group(2)) >= (370 if sys.platform != "win32" else 334)
+	assert int(m.group(2)) >= (375 if sys.platform != "win32" else 339)
 
 
 def make_luc3d(root):

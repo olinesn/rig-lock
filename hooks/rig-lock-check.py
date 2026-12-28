@@ -158,10 +158,12 @@ def tokens_of(command):
 	except ValueError:
 		return None
 
-def simple_commands(tokens):
+def simple_commands(tokens, empty_ends=True):
+	"""The simple commands in a line's tokens. empty_ends: an empty argument ("") ends one too, as the lab machines'
+	rules have always read it; for this Mac it is an argument like any other (grep -c "" x.py starts no x.py)."""
 	cmd = []
 	for t in tokens:
-		if t in OPERATORS or set(t) <= set(";&|()\n"):
+		if t in OPERATORS or (t or empty_ends) and set(t) <= set(";&|()\n"):
 			if cmd:
 				yield cmd
 			cmd = []
@@ -492,6 +494,7 @@ def unwrapped(cmd):
 
 TEST_FILE = re.compile(r"(?:^|[\\/])(?:test_[^\\/]*|[^\\/]*_test|conftest)\.py$")
 TEST_MODULE = re.compile(r"(?:^|\.)(?:tests|test_\w+|\w+_test|conftest)(?:\.|$)")
+LIBRARIES = {"aiohttp.test_utils"}  # named like a test module, and none
 HAS_TESTS = re.compile(r"(?m)^\s*(?:(?:async\s+)?def test|class Test|(?:import|from)\s+(?:pytest|unittest)\b)")
 # Python packages that are a test runner or a heavy program
 HEAVY_PACKAGES = {"pytest", "kilosort", "das", "keypoint_moseq", "sleap", "sleap_nn", "playwright"}
@@ -603,7 +606,7 @@ def functions_of(tokens, ctx):
 
 def tokens_here(tokens, ctx, depth, seen, args=()):
 	"""What a shell text's tokens start that is heavy, or None; args stand for "$@"."""
-	for cmd in simple_commands(tokens):
+	for cmd in simple_commands(tokens, False):
 		cmd = [x for t in cmd for x in (args if t in ("$@", "${@}", "$*") else [t])]
 		if not cmd or note_vars_or_cd(cmd, ctx):
 			continue
@@ -669,7 +672,8 @@ def heavy_import(module):
 	"""What importing a Python module by this name says about a script, or None."""
 	if module.split(".")[0] in HEAVY_PACKAGES:
 		return "imports %s" % module
-	return "imports the test module %s" % module if TEST_MODULE.search(module) else None
+	library = ".".join(module.split(".")[:2]) in LIBRARIES
+	return "imports the test module %s" % module if TEST_MODULE.search(module) and not library else None
 
 def python_file(token, ctx, depth, seen, imported=False):
 	"""What a Python script on this Mac imports or starts that is heavy, or None: pytest, a project's test modules, a
@@ -832,7 +836,7 @@ class Values:
 			if w is not None:
 				yield w
 			else:
-				yield from simple_commands(tokens_of(self.word(n)) or [])
+				yield from simple_commands(tokens_of(self.word(n)) or [], False)
 
 NODE_START = re.compile(r"\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(\s*(?:(['\"`])(.+?)\1|"
 	r"(process\.execPath))\s*(?:,\s*\[([^\]]*)\])?", re.S)
@@ -866,7 +870,7 @@ def node_file(token, ctx, depth, seen):
 	for m in NODE_START.finditer(text):
 		words = ["node"] if m.group(3) else words_of(m.group(2))
 		words += re.findall(r"['\"`]([^'\"`]*)['\"`]", m.group(4) or "")
-		for cmd in simple_commands(words):
+		for cmd in simple_commands(words, False):
 			why = luc3d_test(cmd, ctx) or heavy_here(cmd, ctx.child(), depth + 1, seen)
 			if why:
 				return "the script %s, which starts %s" % (base_of(path), why)
@@ -1655,7 +1659,7 @@ def check(command, ctx=None, hosts=None, wins=None, transfers=True, excused=None
 	if tokens is None:
 		tokens = tokens_of(stripped.split("\n", 1)[0]) or []
 	read_so_far = set()
-	for cmd in simple_commands(tokens):
+	for cmd in simple_commands(tokens, False):
 		if note_vars_or_cd(cmd, ctx):
 			continue
 		why = luc3d_test(cmd, ctx)  # with or without the marker
@@ -1673,9 +1677,10 @@ def check(command, ctx=None, hosts=None, wins=None, transfers=True, excused=None
 			excused.append(why)
 		if skip:
 			continue
-		r = check_remote(cmd, ctx, hosts, wins)
-		if r:
-			return r
+		for part in simple_commands(cmd):
+			r = check_remote(part, ctx, hosts, wins)
+			if r:
+				return r
 	return None
 
 # --- the marker: not beside another run, and not for long --------------------------------------------------------
@@ -2298,6 +2303,10 @@ def script_cases():
 		py("match x:\n\tcase 1: pass\nimport pytest\nprint 'x'\n", True),  # can't be parsed: its import lines
 		py("import helper, json, numpy.testing\nfrom unittest import mock\nprint('import pytest; pytest.main()')\n", False),
 		py("import lazy\n", False),  # imports pytest only when called
+		py("from aiohttp.test_utils import TestClient, TestServer\n", False),  # a library, not the project's tests
+		py("import tests.test_utils\n", True),
+		py("import pytest\n", False, "grep -c '' ./s.py; sed -i '' 's/a/b/' ./s.py"),  # '' is an argument, not an end
+		py("import pytest\n", True, "grep -c '' ./s.py; python s.py ''"),
 		# Python: what it starts
 		py("import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pytest', '-q'], check=True)\n", True),
 		py("import subprocess as sp\ncmd = ['nice', '-n', '5', 'pytest']\nsp.Popen(cmd + ['-q'])\n", True),
@@ -2324,6 +2333,7 @@ def script_cases():
 		sh("nice -n 5 \"$@\"\n", False, "bash s.sh git status"),
 		sh("# pytest runs elsewhere\necho pytest\npython light.py\n", False),
 		sh("pytest\n", False, "bash -n s.sh"),
+		sh("grep -c '' ./s.py\n", False),
 		sh(". ~/sleap-bench/rig_guard.sh \"$@\"\npytest -q\n", False),  # takes the lock by itself
 		sh("~/sleap-bench/rig.sh run --log-dir l me t -- pytest\n", False),
 		sh("~/sleap-bench/rig.sh status\npytest\n", True),  # only asks
