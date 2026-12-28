@@ -55,6 +55,26 @@ def test_each_version_judges_the_same_looks_by_its_own_code(changed):
 	assert first.split()[1] != second.split()[1], "both lines name the same version"
 
 
+# A version that couldn't measure the load at its third look, as rig.py can't at one too soon after the last (MIN_LOOK)
+MISSES_ONE = '''
+class Watch(Watch):
+	taken = 0
+	def sample(self):
+		self.taken += 1
+		users, load = super().sample()
+		return users, None if self.taken == 3 else load
+'''
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["second-misses", "first-misses"])
+def test_a_moment_only_one_version_measured_counts_for_neither(changed, order):
+	# On a slow Windows machine of GitHub's the two had 4 looks and 3, and so not the same moments
+	r = compare(*[LOCK_DIR, changed(MISSES_ONE)][::order], "--seconds", "2", "--every", "0.5")
+	assert r.returncode == 0, r.stderr
+	looks = [int(re.search(r"\): (\d+) looks", line).group(1)) for line in r.stdout.splitlines()]
+	assert len(looks) == 2 and looks[0] == looks[1] >= 2, r.stdout
+
+
 INSIDE = '''
 import argparse, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("compare_versions", sys.argv[1])

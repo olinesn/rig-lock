@@ -2,10 +2,10 @@
 """compare-versions.py <folder> <folder> [--seconds 300]: what two versions of rig.py count beside a run, at the same moments.
 
 For a change to what rig.py counts as load: how many more runs would end RIG_CONTAMINATED on this machine? Each folder
-is an installed lock or a checkout of this repository. Both versions' watchers look from this one process, one
-right after the other, so both judge the same moments, with the machine's own background.json. Then it prints for each
-the load left outside, how much of it no program could be named for, and what the load alone would end a run of this
-length with, by that version's own rule (LoadTrack).
+is an installed lock or a checkout of this repository. Both versions' watchers look from this one process, one right
+after the other, with the machine's own background.json, and a moment counts only when both could measure it, so both
+judge the same ones. Then it prints for each the load left outside, how much of it no program could be named for, and
+what the load alone would end a run of this length with, by that version's own rule (LoadTrack).
 
 Run it inside a rig run, so that no other session's job is beside it, on a machine that does what it does when nobody
 uses it: a busy moment there says more than a quiet hour. It leaves itself out of the count, and the rig.py whose run
@@ -57,11 +57,13 @@ class Side:
 		self.left, self.nameless = [], []
 
 	def look(self):
-		load = self.watch.sample()[1]
+		"""The load outside now, or None: at the first look, and at one too soon after the last (rig.py's MIN_LOOK)."""
+		return self.watch.sample()[1]
+
+	def add(self, load):
 		self.track.add(load)
-		if load is not None:
-			self.left.append((load.rest_cpu, load.rest_io))
-			self.nameless.append(sum(c for c, _, p in load.top if self.rig.cmdline(p).startswith("[")))
+		self.left.append((load.rest_cpu, load.rest_io))
+		self.nameless.append(sum(c for c, _, p in load.top if self.rig.cmdline(p).startswith("[")))
 
 	def text(self):
 		if not self.left:
@@ -85,11 +87,14 @@ def main():
 	end = time.monotonic() + args.seconds
 	while True:
 		t = time.monotonic()
-		for side in sides:
-			side.look()
+		loads = [side.look() for side in sides]
+		if None not in loads:  # a moment only one could measure would make it two different sets of moments
+			for side, load in zip(sides, loads):
+				side.add(load)
 		if t >= end:
 			break
-		time.sleep(max(0.0, t + args.every - time.monotonic()))
+		# On a slow machine a look can take longer than the time between two: then half of it, so that the next isn't too soon
+		time.sleep(max(args.every / 2, t + args.every - time.monotonic()))
 	for name, side in zip(("first", "second"), sides):
 		print("%s (%s): %s" % (name, side.rig.version(side.folder), side.text()))
 
