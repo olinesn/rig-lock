@@ -3224,41 +3224,80 @@ def start_job(cmd, env, log):
 		rig_windows.resume(proc.pid)
 	return proc
 
-def stop_job(proc, sig):
-	"""The run was stopped: stop the job too, or it would go on without the rig."""
-	if WINDOWS:  # Ctrl-C reached the job too; give it 30 s to end, then end it
-		try:
-			proc.wait(30)
-		except subprocess.TimeoutExpired:
-			for job in JOBS.values():
-				job.terminate()
-			proc.kill()
-		return
-	try:
-		os.killpg(proc.pid, getattr(signal, sig))
-	except OSError:
-		pass
-	try:
-		proc.wait(30)
-	except subprocess.TimeoutExpired:
-		os.killpg(proc.pid, signal.SIGKILL)
-		proc.wait()
+def shared_server(p):
+	"""Whether other sessions may be using p, though a job started it: tmux's or screen's server, or an ssh connection others
+	share (ControlPersist; 'ssh: <its socket> [mux]'). Or Podman's conmon, which keeps a container, the engine's to stop."""
+	words = cmdline(p).split() or [""]
+	return (os.path.basename(words[0]).rstrip(":").lower() in ("tmux", "screen") or words[0] == "ssh:" and "[mux]" in words
+		or LINUX and (read_small("/proc/%d/comm" % p.pid) or b"").decode(errors="replace").strip() in CONTAINER_HELPERS)
 
-def end_job(proc):
-	"""Stopped at an experiment machine: end every process of the job now, not after a grace period."""
+def rest_of_job(job, root=None, known=()):
+	"""(the job's processes still there, wherever they are; its shared servers): those with its RIG_JOB, which each inherits
+	(Windows: its job object, which ends as a whole), those that descend from the pid root, and those in known, the (pid,
+	start)s of earlier calls. macOS shows nobody the environment of Apple's own programs (sh, sleep), so those are found by
+	descent only, while what started them is there. What descends from a shared server isn't the job's to end: tmux gives
+	its own RIG_JOB to every window opened in it later, by anyone."""
+	procs = scan()
+	mine = [p for p in procs.values() if p.pid != os.getpid() and (job and p.job == job or (p.pid, p.start) in known
+		or root and Watch.below(p, procs, {root}))]
+	shared = [] if WINDOWS else [p for p in mine if shared_server(p)]
+	roots = {p.pid for p in shared}
+	return [p for p in mine if not Watch.below(p, procs, roots)], shared
+
+def stop_job(proc, sig, job, grace=30.0):
+	"""The run was stopped: stop the job too, or it would go on without the rig. All of it: a program it started in a
+	session of its own (setsid, a daemon) gets no signal sent to the job's process group, and no Ctrl-C. What hasn't
+	ended grace s later is killed. Returns (those outside the group, for the log; the shared servers left running). A job
+	that ends by itself keeps them all."""
+	end, told, known, shared = time.monotonic() + grace, {}, set(), {}
+	def look():
+		rest, servers = rest_of_job(job, proc.pid, known)
+		known.update((p.pid, p.start) for p in rest)
+		shared.update(((p.pid, p.start), p) for p in servers)
+		return [p for p in rest if p.pid != proc.pid]
+	rest = look()  # before the first signal: whoever's parent ends first is nobody's child by the next look
+	if not WINDOWS:  # on Windows the console's Ctrl-C has reached the job already
+		with contextlib.suppress(OSError):
+			os.killpg(proc.pid, getattr(signal, sig))
+	while True:
+		for p in rest:
+			if (p.pid, p.start) in told or WINDOWS:
+				continue
+			with contextlib.suppress(OSError):  # it has ended since
+				if os.getpgid(p.pid) != proc.pid:
+					os.kill(p.pid, getattr(signal, sig))
+					told[p.pid, p.start] = p
+		rest = look()
+		if proc.poll() is not None and not rest:
+			return list(told.values()), list(shared.values())
+		if time.monotonic() >= end:
+			break
+		time.sleep(0.2)
 	if WINDOWS:
-		for job in JOBS.values():
-			job.terminate()
+		told = {(p.pid, p.start): p for p in rest}
+		for j in JOBS.values():
+			j.terminate()
 		with contextlib.suppress(OSError):
 			proc.kill()
-		return
-	with contextlib.suppress(OSError):
-		os.killpg(proc.pid, signal.SIGTERM)
-	try:
-		proc.wait(3)
-	except subprocess.TimeoutExpired:
+	else:
 		with contextlib.suppress(OSError):
 			os.killpg(proc.pid, signal.SIGKILL)
+		for p in rest:
+			with contextlib.suppress(OSError):
+				os.kill(p.pid, signal.SIGKILL)
+	proc.wait()
+	return list(told.values()), list(shared.values())
+
+def end_job(proc, job):
+	"""Stopped at an experiment machine, or by the console closing: end every process of the job now, not after a grace
+	period (on Linux and macOS, 3 s)."""
+	if not WINDOWS:
+		return stop_job(proc, "SIGTERM", job, 3.0)
+	for j in JOBS.values():
+		j.terminate()
+	with contextlib.suppress(OSError):
+		proc.kill()
+	return [], []
 
 # Versions and installing (rig.py version, install; the first line of status and of every rig.log)
 
@@ -3963,10 +4002,10 @@ def cmd_run(args):
 			w.reap = {proc.pid} | (ctrs.helpers if ctrs else set())
 		stopper = Stopper(cfg, found, allowed_kinds(args)) if cfg else None
 		counts = watch(w, lambda: proc.poll() is None, log, args, got, lock, stopper, lambda: proc.poll() is not None)
-		stopped = stopper and stopper.why
+		stopped, (apart, shared) = stopper and stopper.why, ([], [])
 		if stopped:
 			log("STOP: %s; ending the job" % stopped)
-			end_job(proc)
+			apart, shared = end_job(proc, job)
 			write_pause(cfg, stopped)
 			remove_marker("STOP")
 			log("tests paused: %s" % read_pause(datetime.datetime.now()))
@@ -3974,10 +4013,14 @@ def cmd_run(args):
 				log("daytime override ended by the stop: %s" % ended)
 		elif got[0]:
 			if closing.is_set():  # the console is closing: Windows ends rig.py in seconds, so no 30 s for the job
-				end_job(proc)
+				apart, shared = end_job(proc, job)
 			else:
-				stop_job(proc, got[0])
+				apart, shared = stop_job(proc, got[0], job)
 		code = proc.wait()
+		for p in apart:
+			log("stopped with the job, in a session of its own: %s" % describe(p))
+		for p in shared:
+			log("not stopped with the job, as others may use it: %s" % describe(p))
 		# Whatever the job left running on a device keeps the rig until it ends (at most 60 s; not
 		# while the console closes, when the job object has ended all of it): its processes, and its containers'
 		# The rest it left running is named: the rig doesn't wait for it, and it may slow the next run
@@ -4004,7 +4047,7 @@ def cmd_run(args):
 	except BaseException as e:
 		if proc is None or proc.poll() is not None:
 			raise
-		note, verdict = outlive(e, lambda: proc.poll() is None, log, got, "the job", lambda sig: stop_job(proc, sig))
+		note, verdict = outlive(e, lambda: proc.poll() is None, log, got, "the job", lambda sig: stop_job(proc, sig, job))
 		note("job exit %s" % proc.wait())
 		note(verdict)
 		raise
