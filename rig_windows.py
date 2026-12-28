@@ -191,6 +191,22 @@ def process_table():
 			return out
 		off += step
 
+def cpu_busy():
+	"""The CPU s that programs have used on all of Windows (a running count, those that have ended included), or None.
+	Without the time of interrupts and deferred procedure calls, which belongs to no program and which a job's own disk
+	and cameras cause (0.16 cores on a Dell OptiPlex 7060 writing 477 MB/s). With more than 64 logical CPUs Windows
+	may count this program's group of them only: less than all, never more."""
+	size = 48  # SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, one for each logical CPU
+	try:
+		buf = system_information(8, size * (os.cpu_count() or 1))
+	except OSError:
+		return None
+	busy = 0
+	for off in range(0, len(buf) - size + 1, size):
+		idle, kernel, user, deferred, interrupts = struct.unpack_from("<5q", buf, off)
+		busy += kernel + user - idle - deferred - interrupts  # the kernel's time holds the other three
+	return busy / 1e7
+
 _disk = []  # [(query, counter)], or [None] if Windows has no disk counters
 
 def disk_bytes():
@@ -467,6 +483,14 @@ class Job:
 			if ctypes.get_last_error() != 234 or n > 1 << 16:  # ERROR_MORE_DATA
 				return set()
 			n *= 4
+
+	def cpu(self):
+		"""The CPU s of every process there has been in the job, ended ones included (a running count), or None."""
+		buf = ctypes.create_string_buffer(48)
+		if not QueryInformationJobObject(self.h, 1, buf, len(buf), None):  # JobObjectBasicAccountingInformation
+			return None
+		user, kernel = struct.unpack_from("<qq", buf)
+		return (user + kernel) / 1e7
 
 	def terminate(self, code=1):
 		TerminateJobObject(self.h, code)
