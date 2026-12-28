@@ -427,6 +427,18 @@ def test_windows_machine_installed_checked_and_cleaned(lab):
 	never_allowed(lab)
 
 
+@pytest.mark.parametrize("kind", ["linux", pytest.param("windows", marks=needs_pwsh)])
+def test_a_machine_new_to_the_lock(lab, kind):
+	# No RIG_INSTALLED yet: on 2026-12-28 a new Windows PC stopped there ("Cannot find path ... RIG_INSTALLED"), with
+	# nothing installed, since Select-String throws for a missing file whatever its -ErrorAction
+	d = lab.host("new", kind=kind, model="Dell OptiPlex 7060")
+	(d / "root" / "RIG_INSTALLED").unlink()
+	r = lab.push(lab.lock_commit, "new")
+	assert r.returncode == 0, r.stdout + r.stderr
+	assert table(r.stdout) == {"Dell OptiPlex 7060": ("none -> %s" % NEW, "RIG_CLEAN", "removed")}
+	assert "ERROR" not in r.stdout
+
+
 @needs_pwsh
 def test_windows_folder_has_the_powershell_scripts_and_no_waiter(lab):
 	d = lab.host("vm", kind="windows", model="Windows 11 VM")
