@@ -6,6 +6,9 @@ import pytest
 # shouldn't depend on the machine running them (a rig with boost off, a CI runner with cpufreq): by default
 # they read a folder that isn't there, so no CPU note; tests/test_rig_cpu.py gives its own (RIG_CPU_SYSFS).
 os.environ.setdefault("RIG_CPU_SYSFS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-cpufreq-here"))
+# Nor on what other tests wrote and Linux has yet to put on the disk, which a run waits for (rig.write_out): by default
+# none is known of; tests/test_rig_false_clean.py reads the real count
+os.environ.setdefault("RIG_MEMINFO", os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-meminfo-here"))
 
 
 def pytest_configure(config):
