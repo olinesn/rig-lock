@@ -6,8 +6,19 @@ it runs on.
 Several Claude sessions share this Mac and the lab machines; SpikeGLX, DAS, Bonsai/Wine tests, test suites,
 benchmarks, builds and inference run at the same time spoil each other's timings and results (rule: ~/.claude/CLAUDE.md,
 "This MacBook: one test run at a time"). When a Bash command starts such a run outside the lock, this hook stops it
-(MODE "deny") and tells the session how to run it under the lock, or how to say it may run outside it:
-`# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
+(MODE "deny") and tells the session how to run it under the lock. MODE "warn" lets the command run and only tells the
+session.
+
+`# rig: skip <why>` anywhere in the command says a run is light and may go outside the lock. For a run on this Mac that
+is a session's own word about everybody's machine, and a session once used it for two long series of short tests beside
+another's run, so it counts for little:
+  - while this Mac's rig is held it excuses no run on it. Only the owner can: `# rig: ask-owner <why>` makes the hook
+    answer "ask", and Claude Code then puts the command to the person at the prompt (not to auto mode's classifier). In
+    a permission mode where no one may see that question (ASKING_MODES) the hook refuses instead;
+  - while the rig is free it excuses LIGHT_S (a minute) of runs per session in any LIGHT_WINDOW (half an hour). The
+    hook adds up what the session's transcript shows: each such call from its start to its end, its helper agents' and
+    the background ones among them. One run's length isn't known before it ends, so the first long one passes.
+For a run on a lab machine the marker works as it did, whoever holds this Mac's rig.
 
 It also holds a large transfer onto a lab machine, which loads the disk however little CPU it uses, so the marker does
 not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf,
@@ -28,9 +39,13 @@ checkout is a folder whose git remote is talmolab/luc3d or olinesn/luc3d, or tha
 ui/, tests/e2e/), worktrees included; the hook finds it from the script's path, after the command's cd. LUC3D's
 server.py on its own is not a test.
 
-On this Mac it looks at what each command of the line runs: the program (after wrappers such as env, time, nohup,
-timeout, uv run), a script handed to an interpreter (bash x.sh, python x.py, node x.mjs), and python -m modules; the
-lock is `~/sleap-bench/rig.sh run ... -- <command>`.
+On this Mac it looks at what each command of the line runs: the program (after wrappers such as env -u X, nice -n 15,
+timeout -k 5 60, uv run, a loop's do), a script handed to an interpreter (bash x.sh, python x.py, node x.mjs) or run by
+its path, and python -m modules; the lock is `~/sleap-bench/rig.sh run ... -- <command>`. A script counts by its name
+(SCRIPTS) or by what its text runs: one that imports or starts pytest, a project's test modules, a heavy program, or
+another script that does, a few levels down. Not seen: code given on the command line or on the input (python -c,
+python - <<EOF, which sessions use to edit files), what a program built from this text starts, names a script puts
+together as it runs, make's and npm's other targets, and a script made by a program earlier in the same command.
 
 On a lab machine with its own rig lock (RIG_HOSTS: the EVO-X2, Jetson, vm-oline, ChronicRecord, DoublePoke, and the
 hosts in ~/.claude/hooks/rig-hosts.txt; not a Slurm cluster, whose jobs Slurm queues) it looks at:
@@ -62,6 +77,12 @@ import fnmatch, json, os, re, shlex, sys
 MODE = "deny"  # or "warn"
 RIG = os.path.expanduser(os.environ.get("RIG_ROOT", "~/sleap-bench"))
 SKIP = re.compile(r"#\s*rig:\s*skip\b", re.I)
+ASK = re.compile(r"#\s*rig:\s*ask-owner\b", re.I)  # as the marker, and where that isn't enough the owner is asked
+# Permission modes in which a hook's "ask" reaches a person. In the others (bypassPermissions, dontAsk) it may not, so
+# there the hook refuses: a session must not be able to grant itself the exception
+ASKING_MODES = {"default", "acceptEdits", "plan", "auto"}
+LIGHT_S, LIGHT_WINDOW = 60, 1800  # s of runs the marker excuses in one session, in any window of that many s
+UNFINISHED_S = 15  # a run still going counts as at least this: several started together have no length yet
 
 # Programs that are heavy by themselves (file name, lower case)
 PROGRAMS = ["wine", "wine64", "wine64-preloader", "winebuild", "winegcc", "wineg++", "winetricks", "*spikeglx*",
@@ -137,10 +158,12 @@ def tokens_of(command):
 	except ValueError:
 		return None
 
-def simple_commands(tokens):
+def simple_commands(tokens, empty_ends=True):
+	"""The simple commands in a line's tokens. empty_ends: an empty argument ("") ends one too, as the lab machines'
+	rules have always read it; for this Mac it is an argument like any other (grep -c "" x.py starts no x.py)."""
 	cmd = []
 	for t in tokens:
-		if t in OPERATORS or set(t) <= set(";&|()\n"):
+		if t in OPERATORS or (t or empty_ends) and set(t) <= set(";&|()\n"):
 			if cmd:
 				yield cmd
 			cmd = []
@@ -183,7 +206,28 @@ class Ctx:
 		self.search = [d for d in search if d and os.path.isdir(d)]
 		self.docs = list(docs)
 		self.vars = {}
+		self.funcs = {}  # shell functions a script defines: name -> its body's tokens
 		self._index = None
+
+	def child(self):
+		"""A copy for a script or subshell this command starts: what it sets or changes stays in it."""
+		c = Ctx(cwd=self.cwd, docs=self.docs)
+		c.vars, c.funcs = dict(self.vars), dict(self.funcs)
+		return c
+
+	def path(self, token):
+		"""The absolute path a token names, or None if a variable is unknown."""
+		p = self.expand(token)
+		return os.path.normpath(p if os.path.isabs(p) else os.path.join(self.cwd, p)) if p else None
+
+	def script(self, token):
+		"""(path, text) of a script on this Mac: from a heredoc of this command that writes it, or the file itself. The
+		text is None if there is neither. Unlike content_of it never takes a file of the same name from elsewhere."""
+		p = self.path(token)
+		for d in self.docs:
+			if d["target"] and (d["target"] == token or p and self.path(d["target"]) == p):
+				return p or token, d["body"]
+		return p or token, read(p) if p and os.path.isfile(p) else None
 
 	def expand(self, token):
 		"""A path token with $VAR and ~ expanded, or None if a variable is unknown."""
@@ -386,6 +430,452 @@ def heavy(cmd, depth=0, remote=False, win=None):
 			return "the script %s" % name_of(prog)
 	return None
 
+# --- runs on this Mac: past the wrappers, and into the scripts ---------------------------------------------------
+# heavy() judges a command by its program's and script's names, for this Mac and the lab machines alike. For this Mac
+# heavy_here() first takes off everything in front of the program, options with values among them, and then reads the
+# script the command starts: one that imports or starts pytest, a project's tests or a heavy program counts as that.
+
+# Commands that run the command after them, and their options that take a value from the next word
+WRAPPER_VALUES = {
+	"time": "-f --format -o --output", "nohup": "", "command": "", "nice": "-n --adjustment", "exec": "-a",
+	"caffeinate": "-t -w", "stdbuf": "-i --input -o --output -e --error", "arch": "-arch -d -e",
+	"env": "-u --unset -C --chdir -P -S --split-string", "xcrun": "-sdk --sdk -toolchain --toolchain",
+	"sudo": "-u --user -g --group -h --host -p --prompt -C --close-from -D --chdir -R --chroot -T --command-timeout -U -r -t",
+	"timeout": "-k --kill-after -s --signal", "taskpolicy": "-c -d -g -l -m -s -t -p",
+	"xargs": "-E -I -J -L -n -P -R -S -s -a -d",
+	"uv": "--with --with-editable --with-requirements --python -p --project --directory --env-file --group --only-group "
+		"--no-group --extra --index --index-url --default-index --extra-index-url --find-links --from --cache-dir --color -w",
+	"conda": "-n --name -p --prefix --cwd", "poetry": "-C --directory -P --project", "pipenv": "", "pixi": "-e --environment"}
+WRAPPER_VALUES = {k: frozenset(v.split()) for k, v in WRAPPER_VALUES.items()}
+RUN_FIRST = {"uv", "conda", "poetry", "pipenv", "pixi"}  # these run a command only as `uv run <command>`
+SAME_AS = {"gtimeout": "timeout", "gtime": "time", "gnice": "nice", "genv": "env", "gstdbuf": "stdbuf", "mamba": "conda",
+	"micromamba": "conda"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{"}
+PYTHON_VALUES = {"-W", "-X", "--check-hash-based-pycs"}
+NODE_VALUES = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file"}
+
+def unwrapped(cmd):
+	"""A simple command from its program on: without the shell keywords, VAR=value and wrappers before it, whatever
+	options those take. None if there is no program, or it is a lookup (command -v x)."""
+	i = 0
+	while i < len(cmd):
+		t = cmd[i]
+		n = SAME_AS.get(name_of(t), name_of(t))
+		if ASSIGN.match(t) or t in KEYWORDS:
+			i += 1
+			continue
+		if n == "perl" and cmd[i + 1:i + 2] == ["-e"] and "exec" in "".join(cmd[i + 2:i + 3]):
+			i += 3  # perl -e 'alarm 60; exec @ARGV' <command>, macOS's timeout
+			if "shift" in cmd[i - 1] and re.match(r"\d+$", "".join(cmd[i:i + 1])):
+				i += 1
+			continue
+		if n not in WRAPPER_VALUES or (n == "command" and cmd[i + 1:i + 2] in (["-v"], ["-V"])):
+			break
+		if n in RUN_FIRST:
+			if cmd[i + 1:i + 2] != ["run"]:
+				break
+			i += 1
+		i += 1
+		while i < len(cmd) and (cmd[i].startswith("-") or ASSIGN.match(cmd[i])):
+			a = cmd[i]
+			i += 1
+			if n == "env" and (a in ("-S", "--split-string") or a.startswith("--split-string=")):  # its value is the command
+				a = a.partition("=")[2] or "".join(cmd[i:i + 1])
+				return unwrapped(words_of(a) + cmd[i + (cmd[i - 1] in ("-S", "--split-string")):])
+			if a == "--":
+				break
+			if a in WRAPPER_VALUES[n]:
+				i += 1
+		if n == "timeout":
+			i += 1  # how long
+	if i >= len(cmd) or name_of(cmd[i]) == "command":
+		return None
+	return cmd[i:]
+
+TEST_FILE = re.compile(r"(?:^|[\\/])(?:test_[^\\/]*|[^\\/]*_test|conftest)\.py$")
+TEST_MODULE = re.compile(r"(?:^|\.)(?:tests|test_\w+|\w+_test|conftest)(?:\.|$)")
+LIBRARIES = {"aiohttp.test_utils"}  # named like a test module, and none
+HAS_TESTS = re.compile(r"(?m)^\s*(?:(?:async\s+)?def test|class Test|(?:import|from)\s+(?:pytest|unittest)\b)")
+# Python packages that are a test runner or a heavy program
+HEAVY_PACKAGES = {"pytest", "kilosort", "das", "keypoint_moseq", "sleap", "sleap_nn", "playwright"}
+MORE_PROGRAMS = ["tox", "nox", "hyperfine", "ctest"]
+# What makes a test runner only list things: with the marker no way out while the rig is held, these must not be refused
+LISTS = {"pytest": {"--collect-only", "--co", "--fixtures", "--markers", "--setup-plan", "--help", "-h", "--version"},
+	"tox": {"-l", "--listenvs", "list", "l", "config", "c", "--showconfig", "--help", "-h", "--version"},
+	"nox": {"-l", "--list", "--help", "-h", "--version"}, "ctest": {"-N", "--show-only", "--help", "--version"}}
+LISTS["py.test"] = LISTS["pytest"]
+READ_AT_MOST = 40  # scripts and modules read for one command: the hook has 10 s
+
+def heavy_here(cmd, ctx, depth=0, seen=None):
+	"""What makes one simple command run on this Mac a heavy run, or None: its own name, or what the script it starts
+	runs. seen: the scripts read so far."""
+	seen = set() if seen is None else seen
+	cmd = unwrapped(cmd)
+	if cmd and "$" in cmd[0]:  # $PY -m pytest
+		cmd = unwrapped((ctx.expand(cmd[0]) or cmd[0]).split() + cmd[1:])
+	if not cmd or depth > 6 or len(seen) > READ_AT_MOST:
+		return None
+	prog, args = cmd[0], cmd[1:]
+	n = re.sub(r"\.exe$", "", name_of(prog))
+	if n in ctx.funcs:
+		body = ctx.funcs.pop(n)  # a function that calls itself is read once
+		why = tokens_here(body, ctx, depth + 1, seen, args)
+		ctx.funcs[n] = body
+		return why
+	if n in (".", "source"):
+		return shell_file(args[0], ctx, depth, seen, args[1:]) if args else None
+	if n in ELSEWHERE or n in ("rig.sh", "rig.py"):
+		return None
+	if n in SHELLS:
+		for j, a in enumerate(args):
+			if re.match(r"^-[a-z]*c$", a) and not a.startswith("--"):
+				return shell_here(args[j + 1], ctx.child(), depth + 1, seen) if j + 1 < len(args) else None
+			if re.match(r"^-[a-z]*n[a-z]*$", a):
+				return None  # a syntax check
+			if not a.startswith(("-", "+")):
+				return heavy([n, a]) or shell_file(a, ctx.child(), depth, seen, args[j + 1:])
+		return None
+	if n == "coverage" and args[:1] == ["run"]:
+		return python_here(args[1:], ctx, depth, seen)
+	if PYTHON.match(n):
+		return python_here(args, ctx, depth, seen)
+	if n in ("node", "bun", "deno", "tsx"):
+		return node_here(n, args, ctx, depth, seen)
+	if LISTS.get(n, set()) & set(args):
+		return None
+	why = heavy(cmd) or matches(prog, MORE_PROGRAMS) and "the program %s" % n
+	if why:
+		return why
+	if "/" in prog or prog.endswith((".sh", ".py")):  # a script run by its path
+		path, text = ctx.script(prog)
+		first = (text or "").split("\n", 1)[0]
+		if prog.endswith(".py") or first.startswith("#!") and "python" in first:
+			return python_here([prog] + args, ctx, depth, seen)
+		if prog.endswith((".sh", ".command")) or re.match(r"#!.*\b(?:ba|z|da)?sh\b", first):
+			return shell_file(prog, ctx.child(), depth, seen, args)
+		if first.startswith("#!") and "node" in first:
+			return node_here("node", [prog] + args, ctx, depth, seen)
+	return None
+
+def shell_file(token, ctx, depth, seen, args=()):
+	"""What a shell script on this Mac runs that is heavy; None if nothing, if it can't be read, or if it takes the
+	rig lock by itself."""
+	path, text = ctx.script(token)
+	if not text or path in seen:
+		return None
+	seen.add(path)
+	if JOB.search(code_of(text)):
+		return None
+	why = shell_here(text, ctx, depth + 1, seen, args)
+	return "the script %s, which runs %s" % (base_of(path), why) if why else None
+
+def shell_here(text, ctx, depth, seen, args=()):
+	"""What a shell text run on this Mac starts that is heavy, or None."""
+	text, docs = split_heredocs(text)
+	ctx.docs = docs + ctx.docs
+	tokens = tokens_of(text)
+	if tokens is None:
+		tokens = [t for line in text.split("\n") for t in (tokens_of(line) or []) + ["\n"]]
+	return tokens_here(functions_of(tokens, ctx), ctx, depth, seen, args)
+
+def functions_of(tokens, ctx):
+	"""The tokens without the shell functions they define, which go to ctx.funcs: a function counts where it is called."""
+	out, i = [], 0
+	while i < len(tokens):
+		j = i + 1
+		if tokens[i] == "function" and j < len(tokens):
+			i, j = j, j + 1
+			named = True
+		else:
+			named = False
+		if tokens[j:j + 1] == ["()"]:
+			named, j = True, j + 1
+		while named and j < len(tokens) and not tokens[j].strip("\n"):
+			j += 1
+		if not named or tokens[j:j + 1] != ["{"]:
+			out.append(tokens[i])
+			i += 1
+			continue
+		end, level = j + 1, 1
+		while end < len(tokens) and level:
+			level += {"{": 1, "}": -1}.get(tokens[end], 0)
+			end += 1
+		ctx.funcs[tokens[i]] = tokens[j + 1:end - 1]
+		i = end
+	return out
+
+def tokens_here(tokens, ctx, depth, seen, args=()):
+	"""What a shell text's tokens start that is heavy, or None; args stand for "$@"."""
+	for cmd in simple_commands(tokens, False):
+		cmd = [x for t in cmd for x in (args if t in ("$@", "${@}", "$*") else [t])]
+		if not cmd or note_vars_or_cd(cmd, ctx):
+			continue
+		why = luc3d_test(cmd, ctx) or heavy_here(cmd, ctx, depth, seen)
+		if why:
+			return why
+	return None
+
+def python_here(args, ctx, depth, seen):
+	"""What python run with these arguments starts that is heavy, or None. Code given with -c or on its input is not
+	judged."""
+	j = 0
+	while j < len(args):
+		a = args[j]
+		if a in PYTHON_VALUES:
+			j += 2
+			continue
+		m = re.match(r"^-[bBdEiIOPqsSuvx]*([mc])(.*)$", a)
+		if m and m.group(1) == "c" or a == "-":
+			return None
+		if m:
+			rest = ([m.group(2)] if m.group(2) else []) + args[j + 1:]
+			return module_here(rest, ctx, depth, seen) if rest else None
+		if a.startswith("-"):
+			if a in ("-V", "--version", "-h", "--help"):
+				return None
+			j += 1
+			continue
+		if name_of(a) in ("rig.py", "rig.sh") or {"--help", "--version"} & set(args[j + 1:j + 3]):
+			return None
+		if TEST_FILE.search(a):  # a helper can have such a name too: its text decides, if it is there to read
+			text = ctx.script(a)[1]
+			if text is None or HAS_TESTS.search(text):
+				return "the test module %s" % name_of(a)
+		return heavy(["python", a] + args[j + 1:]) or python_file(a, ctx, depth, seen)
+	return None
+
+def module_here(args, ctx, depth, seen):
+	"""python_here for python -m <args>."""
+	name, rest = args[0], args[1:]
+	if name in ("coverage", "cProfile", "profile"):  # they run the script or module after them
+		rest = rest[rest.index("run") + 1:] if name == "coverage" and "run" in rest else rest
+		while rest and rest[0] != "-m" and rest[0].startswith("-"):
+			rest = rest[2 if rest[0] in ("-o", "-s", "--rcfile", "--source", "--data-file") else 1:]
+		return python_here(rest, ctx, depth, seen)
+	if LISTS.get(name, set()) & set(rest):
+		return None
+	why = heavy(["python", "-m", name] + rest)
+	if why:
+		return why
+	if TEST_MODULE.search(name):
+		return "the test module %s" % name
+	path = os.path.join(ctx.cwd, *name.split("."))
+	return next((python_file(p, ctx, depth, seen) for p in (path + ".py", os.path.join(path, "__main__.py"))
+		if os.path.isfile(p)), None)
+
+STARTERS = {"subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
+	"os": {"system", "popen", "execv", "execvp", "execve", "execvpe", "execl", "execlp", "spawnv", "spawnvp", "posix_spawn"},
+	"asyncio": {"create_subprocess_exec", "create_subprocess_shell"}, "pty": {"spawn"}}
+IMPORTERS = {"import_module", "__import__", "run_path", "run_module", "spec_from_file_location", "SourceFileLoader"}
+
+def heavy_import(module):
+	"""What importing a Python module by this name says about a script, or None."""
+	if module.split(".")[0] in HEAVY_PACKAGES:
+		return "imports %s" % module
+	library = ".".join(module.split(".")[:2]) in LIBRARIES
+	return "imports the test module %s" % module if TEST_MODULE.search(module) and not library else None
+
+def python_file(token, ctx, depth, seen, imported=False):
+	"""What a Python script on this Mac imports or starts that is heavy, or None: pytest, a project's test modules, a
+	heavy program, or another script that does. imported: a module beside the script, of which only what it imports
+	as it is loaded counts."""
+	import ast
+	path, text = ctx.script(token)
+	if not text or path in seen or len(seen) > READ_AT_MOST:
+		return None
+	seen.add(path)
+	says = lambda why: "the script %s, which %s" % (base_of(path), why)
+	try:
+		tree = ast.parse(text)
+	except (SyntaxError, ValueError, RecursionError):  # newer Python than the hook's: its import lines
+		found = re.findall(r"(?m)^\s*(?:import|from)\s+([\w.]+)", text)
+		return next((says(w) for w in map(heavy_import, found) if w), None)
+	imports, calls, names, froms, helpers = [], [], {}, {}, set()
+	todo = [(tree, False, None)]
+	while todo:
+		node, inside, function = todo.pop()
+		if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+			inside, function = True, getattr(node, "name", function)
+		if isinstance(node, ast.Import):
+			for a in node.names:
+				imports.append((a.name, inside))
+				froms[a.asname or a.name] = a.name
+		elif isinstance(node, ast.ImportFrom):
+			names_of = [a.name for a in node.names]
+			if node.module != "unittest" or set(names_of) != {"mock"}:
+				imports.append((node.module or "", inside))
+			imports += [("%s.%s" % (node.module, x) if node.module else x, inside) for x in names_of]
+			for a in node.names:
+				froms[a.asname or a.name] = "%s.%s" % (node.module, a.name)
+		elif isinstance(node, ast.Assign):
+			for t in node.targets:
+				if isinstance(t, ast.Name):
+					names.setdefault(t.id, []).append(node.value)
+		elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
+			if isinstance(node.iter, (ast.List, ast.Tuple)):
+				names.setdefault(node.target.id, []).extend(node.iter.elts)
+		elif isinstance(node, ast.Call):
+			f = called(node, froms)
+			calls.append((node, f))
+			if function and starts(f):
+				helpers.add(function)  # def sh(cmd): subprocess.run(cmd)
+		todo += [(c, inside, function) for c in reversed(list(ast.iter_child_nodes(node)))]
+	for name, inside in imports:
+		why = None if imported and inside else heavy_import(name)
+		if why:
+			return says(why)
+	folder = os.path.dirname(path)
+	for name, inside in imports:  # modules beside the script
+		f = os.path.join(folder, *name.split(".")) + ".py"
+		if not (imported and inside) and os.path.isfile(f):
+			why = python_file(f, ctx, depth + 1, seen, True)
+			if why:
+				return says("imports " + why[len("the script "):])
+	if imported:
+		return None
+	values = Values(names, path)
+	for node, f in calls:
+		if f.split(".")[-1] in IMPORTERS:
+			for a in node.args:
+				w = values.word(a)
+				if TEST_FILE.search(w) or f.split(".")[-1] in ("import_module", "__import__", "run_module") and heavy_import(w):
+					return says("imports the test module %s" % base_of(w) if TEST_FILE.search(w) else heavy_import(w))
+		if f == "unittest.main" or f.startswith("unittest.TextTestRunner"):
+			return says("runs unittest")
+		if node.args and (starts(f) or f in helpers):
+			separate = f.split(".")[-1] in ("create_subprocess_exec", "execl", "execlp")
+			first = 1 if re.match(r"os\.(?:exec|spawn|posix)", f) else 0
+			for cmd in ([[values.word(a) for a in node.args[first:]]] if separate else values.commands(node.args[
+					min(first + f.startswith("os.spawn"), len(node.args) - 1)])):
+				why = luc3d_test(cmd, ctx) or heavy_here(cmd, ctx.child(), depth + 1, seen) if cmd else None
+				if why:
+					return says("starts " + why)
+	return None
+
+def called(node, froms):
+	"""The dotted name of what a Python call calls, its import names resolved (sp.run -> subprocess.run)."""
+	import ast
+	f, parts = node.func, []
+	while isinstance(f, ast.Attribute):
+		parts.append(f.attr)
+		f = f.value
+	if not isinstance(f, ast.Name):
+		return ".".join(["?"] + parts[::-1])
+	return ".".join([froms.get(f.id, f.id)] + parts[::-1])
+
+def starts(name):
+	module, _, what = name.rpartition(".")
+	return what in STARTERS.get(module, ())
+
+class Values:
+	"""What the expressions of a Python script that name a command come to, as far as they are written out: "?" stands
+	for what is not."""
+	def __init__(self, names, path):
+		self.names, self.path = names, path
+
+	def word(self, node, depth=0):
+		import ast
+		go = lambda x: self.word(x, depth + 1)
+		if depth > 8:
+			return "?"
+		if isinstance(node, ast.Constant):
+			return str(node.value)
+		if isinstance(node, ast.JoinedStr):
+			return "".join(go(v.value) if isinstance(v, ast.FormattedValue) else go(v) for v in node.values)
+		if isinstance(node, ast.Name):
+			if node.id == "__file__":
+				return self.path
+			return go(self.names[node.id][0]) if node.id in self.names else "?"
+		if isinstance(node, ast.Attribute):
+			if node.attr == "executable":
+				return "python"  # sys.executable
+			return os.path.dirname(go(node.value)) if node.attr == "parent" else "?"
+		if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+			return go(node.left) + ("/" if isinstance(node.op, ast.Div) else "") + go(node.right)
+		if isinstance(node, ast.Call):
+			f = called(node, {}).split(".")[-1]
+			if f in ("resolve", "absolute", "as_posix", "expanduser", "format") and isinstance(node.func, ast.Attribute) and not node.args:
+				return go(node.func.value)
+			if f in ("str", "Path", "abspath", "realpath", "expanduser", "fspath", "quote", "which") and node.args:
+				return go(node.args[0])
+			if f == "dirname" and node.args:
+				return os.path.dirname(go(node.args[0]))
+			if f == "join" and node.args:
+				return "/".join(go(a) for a in node.args)
+		return "?"
+
+	def words(self, node, depth=0):
+		"""The words of a list or tuple that is a command, or None if it isn't one."""
+		import ast
+		if depth > 8:
+			return None
+		if isinstance(node, (ast.List, ast.Tuple)):
+			out = []
+			for e in node.elts:
+				inner = self.words(e.value, depth + 1) if isinstance(e, ast.Starred) else None
+				out += inner if inner is not None else [self.word(e)]
+			return out
+		if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+			left, right = self.words(node.left, depth + 1), self.words(node.right, depth + 1)
+			return None if left is None else left + (right if right is not None else ["?"])
+		if isinstance(node, ast.Name) and node.id in self.names:
+			return self.words(self.names[node.id][0], depth + 1)
+		if isinstance(node, ast.Call) and called(node, {}).split(".")[-1] in ("split", "list") and (node.args or
+				isinstance(node.func, ast.Attribute)):
+			a = node.args[0] if node.args else node.func.value
+			w = self.words(a, depth + 1)
+			return w if w is not None else words_of(self.word(a))
+		return None
+
+	def commands(self, node):
+		"""Each command an argument of subprocess.run or os.system may be, as a list of words."""
+		import ast
+		nodes = self.names.get(node.id, [node]) if isinstance(node, ast.Name) else [node]
+		for n in nodes[:20]:
+			w = self.words(n)
+			if w is not None:
+				yield w
+			else:
+				yield from simple_commands(tokens_of(self.word(n)) or [], False)
+
+NODE_START = re.compile(r"\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\s*\(\s*(?:(['\"`])(.+?)\1|"
+	r"(process\.execPath))\s*(?:,\s*\[([^\]]*)\])?", re.S)
+NODE_IMPORT = re.compile(r"(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(['\"])([^'\"\n]+)\1")
+
+def node_here(n, args, ctx, depth, seen):
+	"""What node, bun or deno run with these arguments starts that is heavy, or None."""
+	j = 0
+	while j < len(args):
+		a = args[j]
+		if a in ("-e", "--eval", "-p", "--print", "-c", "--check", "-"):
+			return None
+		if a == "--test" or n != "node" and a == "test":
+			return "%s %s" % (n, a)
+		if a.startswith("-") or n != "node" and a == "run":
+			j += 2 if a in NODE_VALUES else 1
+			continue
+		return heavy([n, a] + args[j + 1:]) or node_file(a, ctx, depth, seen)
+	return None
+
+def node_file(token, ctx, depth, seen):
+	"""What a JavaScript file on this Mac imports or starts that is heavy, or None (its text is searched, not parsed)."""
+	path, text = ctx.script(token)
+	if not text or path in seen:
+		return None
+	seen.add(path)
+	text = re.sub(r"(?m)^\s*//.*$|/\*.*?\*/", "", text, flags=re.S | re.M) if len(text) < 1 << 19 else text
+	for m in NODE_IMPORT.finditer(text):
+		if re.match(r"(?:@playwright/|playwright(?:-core)?$|puppeteer(?:-core)?$)", m.group(2)):
+			return "the script %s, which imports %s" % (base_of(path), m.group(2))
+	for m in NODE_START.finditer(text):
+		words = ["node"] if m.group(3) else words_of(m.group(2))
+		words += re.findall(r"['\"`]([^'\"`]*)['\"`]", m.group(4) or "")
+		for cmd in simple_commands(words, False):
+			why = luc3d_test(cmd, ctx) or heavy_here(cmd, ctx.child(), depth + 1, seen)
+			if why:
+				return "the script %s, which starts %s" % (base_of(path), why)
+	return None
+
 # --- LUC3D tests: the marker does not excuse them ---------------------------------------------------------------
 # Every LUC3D (LUCID) test on this Mac goes through the rig lock, however small (~/.claude/CLAUDE.md: "All LUCID (LUC3D)
 # testing"), so `# rig: skip` does not let one run outside it. A LUC3D checkout is a folder whose git remote is
@@ -425,10 +915,10 @@ def luc3d_test(cmd, ctx, depth=0):
 	"""What makes a simple command a LUC3D test run outside the rig lock, or None: a script handed to node, bun or
 	deno under a LUC3D checkout's tests/ or scripts/bench/ (browser benches), a headed run through its
 	scripts/browser-lock.mjs (unless that takes the rig itself), or its SLEAP compatibility check."""
-	i = program_at(cmd)
-	if i is None:
+	cmd = unwrapped(cmd)
+	if not cmd:
 		return None
-	prog, args = cmd[i], cmd[i + 1:]
+	prog, args = cmd[0], cmd[1:]
 	n = name_of(prog)
 	if n.endswith("rig.sh") or n == "rig.py" or (n.startswith("python") and args[:1] and name_of(args[0]) == "rig.py"):
 		return None  # inside the lock
@@ -1144,13 +1634,14 @@ def large_transfer(command, ctx, hosts, wins=frozenset(), gates=frozenset(), dep
 				return host, "a large transfer (%s from another machine)" % kind
 	return None
 
-def check(command, ctx=None, hosts=None, wins=None, transfers=True):
+def check(command, ctx=None, hosts=None, wins=None, transfers=True, excused=None):
 	"""(None for this Mac or the lab machine's name, what makes it heavy) if a Bash command starts a heavy run
 	outside the rig lock, or a large transfer onto a lab machine whose rig it doesn't check first; None if neither.
-	`# rig: skip` excuses any run but a LUC3D test, and no large transfer. transfers=False: judge only runs."""
+	`# rig: skip` excuses any run but a LUC3D test, and no large transfer. What makes a run on this Mac heavy that it
+	excuses goes into the list excused: whether it may run now is allowed_now's to say. transfers=False: judge only runs."""
 	if not command:
 		return None
-	skip = SKIP.search(command)
+	skip = SKIP.search(command) or ASK.search(command)
 	stripped, docs = split_heredocs(command)
 	ctx = ctx or Ctx()
 	ctx.docs = docs
@@ -1167,21 +1658,171 @@ def check(command, ctx=None, hosts=None, wins=None, transfers=True):
 	tokens = tokens_of(stripped)
 	if tokens is None:
 		tokens = tokens_of(stripped.split("\n", 1)[0]) or []
-	for cmd in simple_commands(tokens):
+	read_so_far = set()
+	for cmd in simple_commands(tokens, False):
 		if note_vars_or_cd(cmd, ctx):
 			continue
 		why = luc3d_test(cmd, ctx)  # with or without the marker
 		if why:
 			return None, why
+		if skip and excused is None:
+			continue
+		try:
+			why = heavy_here(cmd, ctx, 0, read_so_far)
+		except Exception:  # reading a script broke: judge by the names, as without it
+			why = heavy(cmd)
+		if why and (not skip or "a LUC3D test" in why):
+			return None, why
+		if why:
+			excused.append(why)
 		if skip:
 			continue
-		why = heavy(cmd)
-		if why:
-			return None, why
-		r = check_remote(cmd, ctx, hosts, wins)
-		if r:
-			return r
+		for part in simple_commands(cmd):
+			r = check_remote(part, ctx, hosts, wins)
+			if r:
+				return r
 	return None
+
+# --- the marker: not beside another run, and not for long --------------------------------------------------------
+# `# rig: skip` is a session's own word that a run is light. It doesn't count while this Mac's rig is held: a run
+# beside the holder's spoils that run whatever its session thinks of it. While the rig is free it excuses LIGHT_S of
+# runs per session in any LIGHT_WINDOW, as the session's transcript shows them; a series goes through the lock.
+
+def rig_holder():
+	"""Who holds this Mac's rig, as RIG_BUSY says it (rig.py's Flock.state, without starting rig.py), or None."""
+	try:
+		with open(os.path.join(RIG, "RIG_BUSY"), encoding="utf-8", errors="replace") as f:
+			text = f.read().strip()
+	except OSError:
+		return None
+	if not text:
+		return None
+	import fcntl
+	try:
+		fd = os.open(os.path.join(RIG, ".rig.lock"), os.O_RDONLY)
+	except OSError:
+		return None
+	try:
+		fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+	except OSError:
+		return text  # a running rig.py has it
+	finally:
+		os.close(fd)
+	job = re.search(r"\bpid=(\d+) pidstart=", text)  # its rig.py was killed: held until its job ends
+	try:
+		os.kill(int(job.group(1)), 0)
+	except (AttributeError, ProcessLookupError):
+		return None
+	except PermissionError:
+		pass
+	return text
+
+def seconds_of(stamp):
+	"""A transcript's time (2026-12-27T20:24:58.123Z) in seconds since 1970, or None."""
+	import calendar, time
+	m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z$", stamp or "")
+	return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) + float(m.group(2) or 0) if m else None
+
+def tail_since(path, since):
+	"""The lines of a transcript, as bytes, back to the time since or a little before (at most its last 64 MB)."""
+	size, take = os.path.getsize(path), 1 << 21
+	with open(path, "rb") as f:
+		while True:
+			f.seek(max(0, size - take))
+			lines = f.read().split(b"\n")
+			if take < size:
+				lines = lines[1:]  # cut in two
+			m = next((m for m in (re.search(rb'"timestamp":\s*"([^"]+)"', x) for x in lines) if m), None)
+			first = seconds_of(m.group(1).decode("ascii", "replace")) if m else None
+			if take >= size or take >= 1 << 26 or (first is not None and first < since):
+				return lines
+			take *= 4
+
+def marked_runs(path, since):
+	"""{tool call id: [start, end or None, command, folder]} of the Bash calls with the marker in a transcript. A
+	background call ends with its notification, not with its result."""
+	lines, runs, background = tail_since(path, since), {}, set()
+	for line in lines:
+		if b"rig:" in line and b'"tool_use"' in line and b'"assistant"' in line:
+			r = json.loads(line)
+			if r.get("type") != "assistant":
+				continue  # a log of what was sent to the API repeats the call, without its time
+			for x in (r.get("message") or {}).get("content") or []:
+				i = x.get("input") if isinstance(x, dict) and x.get("name") == "Bash" else None
+				if i and (SKIP.search(i.get("command") or "") or ASK.search(i["command"])):
+					runs[x["id"]] = [seconds_of(r.get("timestamp")), None, i["command"], r.get("cwd")]
+					if i.get("run_in_background"):
+						background.add(x["id"])
+	ids = [i.encode() for i in runs]
+	for line in lines:
+		if not any(i in line for i in ids):
+			continue
+		r = json.loads(line)
+		t = seconds_of(r.get("timestamp"))
+		if r.get("type") == "call-started" and r.get("toolUseId") in runs:
+			runs[r["toolUseId"]][0] = t  # once allowed: a wait at a permission prompt isn't the run's
+		elif r.get("type") == "user" and isinstance((r.get("message") or {}).get("content"), list):
+			for x in r["message"]["content"]:
+				i = x.get("tool_use_id") if isinstance(x, dict) else None
+				if i in runs and (i not in background or x.get("is_error")):
+					runs[i][1] = t
+		elif b"<task-notification>" in line:
+			m = re.search(r"<tool-use-id>([^<]+)</tool-use-id>", str(r.get("content") or r.get("message")))
+			if m and m.group(1) in runs and runs[m.group(1)][1] is None:
+				runs[m.group(1)][1] = t
+	return runs
+
+def light_seconds(data, now):
+	"""How long the runs on this Mac that the marker excused in this session (its subagents too) took in the last
+	LIGHT_WINDOW."""
+	import glob
+	main_one = data.get("transcript_path") or ""
+	since, total = now - LIGHT_WINDOW, 0
+	more = glob.glob(glob.escape(re.sub(r"\.jsonl$", "", main_one)) + "/subagents/**/*.jsonl", recursive=True)
+	for path in [main_one] + more:
+		try:
+			if os.path.getmtime(path) < since:
+				continue
+			runs = marked_runs(path, since)
+		except (OSError, ValueError):
+			continue
+		for i, (start, end, command, cwd) in runs.items():
+			if i == data.get("tool_use_id") or start is None or (end or start) < since:
+				continue  # this call; or over, or lost (no end since the app was restarted), before the window
+			excused = []
+			check(command, Ctx(cwd=cwd), set(), set(), False, excused)
+			if excused:
+				total += (end if end else max(now, start + UNFINISHED_S)) - max(start, since)
+	return total
+
+def allowed_now(command, why, data, now):
+	"""None if a run the marker excuses may start now, else (the hook's decision, the text for it)."""
+	holder = rig_holder()
+	if holder:
+		who = "%s holds it" % re.sub(r"\s*\brigpid=.*", "", holder)
+	else:
+		used = light_seconds(data, now)
+		if used < LIGHT_S:
+			return None
+		who = "it is free"
+	if ASK.search(command) and data.get("permission_mode") in ASKING_MODES:
+		return "ask", ("This Mac's rig lock: a session asks to run %s outside it%s. Allow it only if the run may disturb, "
+			"and be disturbed by, what runs now." % (why, ", while " + who if holder else ""))
+	if holder:
+		return "deny", held_text(why, who)
+	return "deny", ("This Mac's rig lock: `# rig: skip` excuses about a minute of runs per session in any half hour, and "
+		"this session's took %d s. This command starts another (%s): run it under the lock, which is free, and put what is "
+		"left of the series into one script and one run, in the background: "
+		"`~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <command>`. Rule: ~/.claude/CLAUDE.md, "
+		"\"This MacBook: one test run at a time\"." % (round(used), why))
+
+def held_text(why, who):
+	return ("This Mac's rig lock: %s. This command starts a run beside it (%s), which spoils both, however light it looks: "
+		"while the rig is held, `# rig: skip` excuses no run on this Mac. Queue it, in the background, with a time estimate "
+		"and the expected wait: `~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <command>` starts it "
+		"when the rig is free. Put several runs into one script and one rig run, and go on with work that runs nothing "
+		"meanwhile. Only the owner can let it run now: if they told you to, put `# rig: ask-owner <why>` in the command, and "
+		"Claude Code asks them. Rule: ~/.claude/CLAUDE.md, \"This MacBook: one test run at a time\"." % (who, why))
 
 def scratchpad_of(data):
 	tp = data.get("transcript_path") or ""
@@ -1189,23 +1830,37 @@ def scratchpad_of(data):
 	slug = os.path.basename(os.path.dirname(tp))
 	if not (sid and slug):
 		return None
-	return "/private/tmp/claude-%d/%s/%s/scratchpad" % (os.getuid(), slug, sid)
+	uid = os.getuid() if hasattr(os, "getuid") else 0  # the tests run on Windows too
+	return "/private/tmp/claude-%d/%s/%s/scratchpad" % (uid, slug, sid)
+
+def answer(decision, text):
+	"""Print the hook's answer: deny or ask, with its reason (MODE "warn": only the text, for the session)."""
+	out = {"hookEventName": "PreToolUse", "additionalContext": text} if MODE != "deny" else {
+		"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": text}
+	print(json.dumps({"hookSpecificOutput": out}))
 
 def main():
+	import time
 	if sys.platform != "darwin" or not os.path.isfile(os.path.join(RIG, "rig.py")):
 		return
 	data = json.load(sys.stdin)
-	if data.get("tool_name") != "Bash":
-		return
+	r = decide(data, time.time()) if data.get("tool_name") == "Bash" else None
+	if r:
+		answer(*r)
+
+def decide(data, now):
+	"""(deny or ask, the text for it) for a Bash call as Claude Code hands it to the hook, or None: it may run."""
 	command = (data.get("tool_input") or {}).get("command") or ""
 	def ctx():
 		return Ctx(cwd=data.get("cwd"), search=[scratchpad_of(data)])
+	excused = []
 	try:
-		r = check(command, ctx())
+		r = check(command, ctx(), excused=excused)
 	except Exception:  # judging transfers broke: judge the runs, as without it
-		r = check(command, ctx(), transfers=False)
+		excused = []
+		r = check(command, ctx(), transfers=False, excused=excused)
 	if not r:
-		return
+		return allowed_now(command, excused[0], data, now) if excused else None
 	host, why = r
 	if why.startswith("a large transfer"):
 		windows = host in rig_hosts(WIN_HOSTS | local_hosts()[1])
@@ -1226,7 +1881,7 @@ def main():
 			"with PowerShell instead where you can (Get-Process, Test-Path, Get-Content, Get-PnpDevice). `rig.py status` "
 			"through `$env:RIG_PYTHON` stays allowed. If it must run outside a job, add `# rig: skip <why>` to the "
 			"command. Rule: ~/.claude/CLAUDE.md, \"On the lab machines too\"." % (host, why))
-	elif host is None and why.startswith("a LUC3D test"):
+	elif host is None and "a LUC3D test" in why:
 		text = ("This Mac's rig lock: this command runs %s outside it. Every LUC3D (LUCID) test on this Mac goes through "
 			"the rig lock, however small: the unit, mjs and e2e suites, single test files (`node tests/...`), headed runs, "
 			"browser benches and the SLEAP compatibility check. `# rig: skip` does not excuse one, so don't use it to get "
@@ -1236,12 +1891,15 @@ def main():
 			"`... -- node scripts/browser-lock.mjs --label=<tag> -- <command>`). Several runs for one change (fail before, "
 			"pass after, the suite) go in one script in one rig run. Rule: ~/.claude/CLAUDE.md, \"All LUCID (LUC3D) "
 			"testing\"." % why)
+	elif host is None and rig_holder():
+		text = held_text(why, "%s holds it" % re.sub(r"\s*\brigpid=.*", "", rig_holder() or "a run"))
 	elif host is None:
 		text = ("This Mac's rig lock: this command starts a heavy run (%s) outside it, and runs on this Mac must not "
-			"compete (SpikeGLX, DAS, Bonsai/Wine, test suites, benchmarks, builds). Check `~/sleap-bench/rig.sh status`, "
-			"then run it under the lock, in the background, with a time estimate: "
-			"`~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <command>`. If it is light (under ~30 s, "
-			"about a core) or must run outside the lock, add `# rig: skip <why>` to the command. Rule: ~/.claude/CLAUDE.md, "
+			"compete (SpikeGLX, DAS, Bonsai/Wine, test suites, benchmarks, builds). The rig is free: run it under the lock, "
+			"in the background, with a time estimate: "
+			"`~/sleap-bench/rig.sh run --log-dir <folder> <session name> <tag> -- <command>`. If it is one light run (under "
+			"~30 s, about a core), `# rig: skip <why>` in the command lets it run outside, for about a minute of runs per "
+			"session in any half hour, and only while the rig is free. Rule: ~/.claude/CLAUDE.md, "
 			"\"This MacBook: one test run at a time\"." % why)
 	else:
 		text = ("The rig lock on %s: %s, outside that machine's rig lock, and runs on a lab machine must not compete "
@@ -1255,12 +1913,7 @@ def main():
 			"status`) and give a time estimate with the expected wait. If it is light (under ~30 s, about a core) or "
 			"must run outside the lock, add `# rig: skip <why>` to the command. Rule: ~/.claude/CLAUDE.md, \"On the lab "
 			"machines too\"." % (host, why))
-	if MODE == "deny":
-		out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-			"permissionDecisionReason": text}}
-	else:
-		out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
-	print(json.dumps(out))
+	return "deny", text
 
 CASES = [  # (command, heavy?)
 	("wine ~/bonsai-mac/Bonsai.exe --start x.bonsai", True),
@@ -1309,8 +1962,57 @@ CASES = [  # (command, heavy?)
 	("~/bonsai-mac/dotnet/dotnet --info", False),
 	("python3 predict_video.py clip.mp4 out/ models/cen models/ci", True),
 	("node cli/track.mjs --session x", True),
+	# wrappers, with options that take a value, keywords and variables before the program
+	("nice -n 15 python -m pytest", True),
+	("nice -n 15 pytest -q tests", True),
+	("nice --adjustment 15 python -m pytest", True),
+	("nice -15 python -m pytest", True),
+	("env -u PYTHONPATH python -m pytest", True),
+	("env -u A -C /tmp B=1 pytest", True),
+	("env -S 'python -m pytest -q'", True),
+	("caffeinate -t 60 python -m pytest", True),
+	("caffeinate -i -w 123 make -j8", True),
+	("timeout -k 5 60 python -m pytest", True),
+	("timeout --signal KILL $T nice -n 5 pytest", True),
+	("gtimeout -s INT 60 pytest", True),
+	("/usr/bin/time -o t.txt python -m pytest", True),
+	("taskpolicy -c utility python -m pytest", True),
+	("sudo -u me pytest", True),
+	("perl -e 'alarm 60; exec @ARGV' python -m pytest", True),
+	("perl -e 'alarm shift; exec @ARGV' 60 python -m pytest", True),
+	("ls tests/*.py | xargs -n 1 python -m pytest", True),
+	("uv run --group dev --with-requirements r.txt pytest", True),
+	("conda run -n env python -m pytest", True),
+	("for i in 1 2 3; do python -m pytest -q; done", True),
+	("if true; then nice -n 15 pytest; fi", True),
+	("PY='nice -n 5 python3'; $PY -m pytest", True),
+	("python -W ignore -X dev -m pytest", True),
+	("python -Im pytest", True),
+	("coverage run -m pytest", True),
+	("python -m coverage run --source x -m pytest", True),
+	("python tests/test_x.py", True),
+	("python -m tests.test_x", True),
+	("node --import ./x.mjs --test", True),
+	("nice -n 15 python3 helper.py", False),
+	("env -u PYTHONPATH git status", False),
+	("caffeinate -t 60 sleep 60", False),
+	("timeout -k 5 60 ruff check .", False),
+	("nice -n 15 ~/sleap-bench/rig.sh run --log-dir x me t -- pytest", False),
+	("python -m pytest --collect-only -q tests | tail -3", False),
+	("pytest --co -q; tox list; nox -l", False),
+	("tox -e py312", True),
+	("hyperfine ./x", True),
+	("perl -e 'print 1' pytest", False),
+	("command -v pytest", False),
+	("for f in tests/*.py; do wc -l $f; done", False),
+	("ruff check tests && gh pr view 3", False),
+	("python3 - <<'EOF'\np='tests/test_x.py'\ns=open(p).read().replace('import pytest','')\nopen(p,'w').write(s)\nEOF", False),
+	# a script written by the same command
+	("cat > /nonexistent/s.py <<'EOF'\nimport pytest\npytest.main(['-q'])\nEOF\npython /nonexistent/s.py", True),
+	("cat > /nonexistent/s.py <<'EOF'\nprint('import pytest')\nEOF\npython /nonexistent/s.py", False),
 	# on a lab machine
 	("ssh evo-x2 'cd x; pytest -q; make'", True),
+	("ssh evo-x2 'nice -n 15 python -m pytest'", False),  # the lab machines' rules: unchanged
 	("perl -e 'alarm 60; exec @ARGV' ssh -o BatchMode=yes evo-x2 'nohup python3 ~/sae/train_sae.py > log 2>&1 &'", True),
 	("ssh jetson 'nvidia-smi; ls ~; tail -5 ~/x/train.log'", False),
 	("ssh evo-x2 '~/venvs/v/bin/python ~/xvendor/xv_worker.py --plan p.json --worker w --out o --device xpu; python3 ~/x/predict.py'", True),
@@ -1576,6 +2278,164 @@ def file_cases():
 			"ssh evo-x2 '~/sleap-bench/rig.sh run --log-dir x me dl -- bash ~/x/get.sh'", False),
 	]
 
+def script_cases():
+	"""Cases of scripts on this Mac, judged by what they run: (files, command, heavy?)."""
+	def py(code, h, command="python s.py"):
+		return {"s.py": code, "tests/test_x.py": "import pytest\n", "helper.py": "import json\n", "suite.py":
+			"from tests import test_x\n", "lazy.py": "def f():\n\timport pytest\n", "run.sh": "pytest -q\n"}, command, h
+	def named(name, code, h):
+		return {name: code}, "python " + name, h
+	def sh(code, h, command="bash s.sh"):
+		return {"s.sh": code, "s.py": "import tests.test_x\n", "light.py": "print(1)\n"}, command, h
+	return [
+		# Python: what it imports
+		py("import sys\nfrom tests import test_x\nfor i in range(int(sys.argv[1])): test_x.run(i)\n", True, "python s.py 7 12"),
+		py("import sys\nsys.path.insert(0, 'tests')\nimport test_x as t\nt.run()\n", True, "nice -n 15 python -u s.py"),
+		py("import pytest\nraise SystemExit(pytest.main())\n", True, "cd %(root)s && ./s.py"),
+		py("def main():\n\timport pytest\n\tpytest.main()\nmain()\n", True),
+		py("import importlib\nimportlib.import_module('tests.test_x')\n", True),
+		py("import runpy\nrunpy.run_path('tests/test_x.py')\n", True),
+		py("from sleap_nn.predict import run\n", True),
+		py("import unittest\nunittest.main()\n", True),
+		named("fix_test.py", "p = 'x.py'\nopen(p, 'w').write(open(p).read().replace('def test_a', 'def test_b'))\n", False),
+		named("check_test.py", "def test_a():\n\tassert 1\ntest_a()\n", True),
+		py("import suite\n", True),  # the module beside it imports the tests
+		py("match x:\n\tcase 1: pass\nimport pytest\nprint 'x'\n", True),  # can't be parsed: its import lines
+		py("import helper, json, numpy.testing\nfrom unittest import mock\nprint('import pytest; pytest.main()')\n", False),
+		py("import lazy\n", False),  # imports pytest only when called
+		py("from aiohttp.test_utils import TestClient, TestServer\n", False),  # a library, not the project's tests
+		py("import tests.test_utils\n", True),
+		py("import pytest\n", False, "grep -c '' ./s.py; sed -i '' 's/a/b/' ./s.py"),  # '' is an argument, not an end
+		py("import pytest\n", True, "grep -c '' ./s.py; python s.py ''"),
+		# Python: what it starts
+		py("import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pytest', '-q'], check=True)\n", True),
+		py("import subprocess as sp\ncmd = ['nice', '-n', '5', 'pytest']\nsp.Popen(cmd + ['-q'])\n", True),
+		py("import os\nos.system('cd x && python -m pytest')\n", True),
+		py("from subprocess import run\nPY = '/v/bin/python'\nfor c in (['ls'], [PY, '-m', 'pytest']):\n\trun(c)\n", True),
+		py("import subprocess\ndef sh(c):\n\treturn subprocess.run(c, shell=True)\nsh('make -j8')\n", True),
+		py("import subprocess\nsubprocess.run(['bash', 'run.sh'])\n", True),
+		py("import subprocess, sys, pathlib\nH = pathlib.Path(__file__).resolve().parent\n"
+			"subprocess.run([sys.executable, str(H / 'suite.py')])\n", True),
+		py("import subprocess\nsubprocess.run(['git', 'log', '--', 'tests/test_x.py'])\nprint(['make', 'model'])\n", False),
+		py("import subprocess, os\nR = os.path.expanduser('~/sleap-bench/rig.sh')\n"
+			"subprocess.run([R, 'run', '--log-dir', 'l', 'me', 't', '--', 'pytest'])\n", False),
+		py("import pytest\n", False, "python -m py_compile s.py && python -m json.tool x.json && cat s.py"),
+		py("import pytest\n", False, "~/sleap-bench/rig.sh run --log-dir l me t -- python s.py"),
+		py("import pytest\n", False, "python - < s.py"),  # code on the input: not judged
+		# shell scripts
+		sh("#!/bin/bash\nset -e\nfor i in 1 2; do nice -n 15 python -m pytest -q; done\n", True),
+		sh("#!/bin/bash\npython s.py\n", True, "./s.sh"),
+		sh("t() { python -m pytest \"$@\"; }\nt -q\n", True),
+		sh("t() { python -m pytest \"$@\"; }\nfunction u {\n\tmake\n}\necho ready\n", False),  # defined, not called
+		sh("t() { make; }\n", True, "source s.sh; t"),
+		sh("t() { make; }\n", False, "source s.sh; echo t"),
+		sh("nice -n 5 \"$@\"\n", True, "bash s.sh pytest -q"),
+		sh("nice -n 5 \"$@\"\n", False, "bash s.sh git status"),
+		sh("# pytest runs elsewhere\necho pytest\npython light.py\n", False),
+		sh("pytest\n", False, "bash -n s.sh"),
+		sh("grep -c '' ./s.py\n", False),
+		sh(". ~/sleap-bench/rig_guard.sh \"$@\"\npytest -q\n", False),  # takes the lock by itself
+		sh("~/sleap-bench/rig.sh run --log-dir l me t -- pytest\n", False),
+		sh("~/sleap-bench/rig.sh status\npytest\n", True),  # only asks
+		# JavaScript
+		({"s.mjs": "import { chromium } from 'playwright';\n"}, "node s.mjs", True),
+		({"s.mjs": "import { spawnSync } from 'node:child_process';\nspawnSync('node', ['tests/e2e/x.mjs']);\n"}, "node s.mjs", True),
+		({"s.mjs": "import fs from 'fs';\n// import 'playwright'\nconsole.log('tests/x.mjs');\n"}, "node s.mjs", False),
+	]
+
+T0 = 1800000000  # the simulated clock of state_cases
+
+def transcript(calls, now=T0):
+	"""A transcript of Bash calls [(s before now, s it took or None if it still runs, command[, "bg"])], as Claude Code
+	writes one."""
+	import time
+	stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".500Z"
+	out = []
+	for i, (ago, took, command, *bg) in enumerate(calls):
+		start, name = now - ago - 0.5, "toolu_%d" % i
+		out.append({"type": "assistant", "timestamp": stamp(start), "cwd": "/", "message": {"role": "assistant", "content": [
+			{"type": "tool_use", "id": name, "name": "Bash", "input": dict({"command": command}, **({"run_in_background": True}
+				if bg else {}))}]}})
+		done = {"type": "user", "message": {"role": "user", "content": [
+			{"type": "tool_result", "tool_use_id": name, "content": "", "is_error": False}]}}
+		if bg:
+			out.append(dict(done, timestamp=stamp(start)))
+			done = {"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<task-id>b</task-id>\n"
+				"<tool-use-id>%s</tool-use-id>\n</task-notification>" % name}
+		if took is not None:
+			out.append(dict(done, timestamp=stamp(start + took)))
+	return "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in out)
+
+def state_cases():
+	"""Cases of the marker with the rig held or free: (held?, the session's calls so far, command, "deny", "ask" or
+	None[, permission mode])."""
+	run, light = "python -m pytest -q x.py", "  # rig: skip light"
+	marked, ask = run + light, run + "  # rig: ask-owner they said it may"
+	return [
+		# held: the marker excuses no run on this Mac
+		(True, [], marked, "deny"),
+		(True, [], run, "deny"),
+		(True, [], "nice -n 15 " + marked, "deny"),
+		(True, [], "node tests/test-x.mjs" + light, "deny"),
+		(True, [], "make -j8" + light, "deny"),
+		(True, [], "~/sleap-bench/rig.sh run --log-dir l me t -- " + run, None),
+		(True, [], "git status" + light, None),
+		(True, [], "ssh evo-x2 'python3 ~/x/predict.py'" + light, None),  # a lab machine's rig is another one
+		# ... unless the owner is asked, by Claude Code, and is there to answer
+		(True, [], ask, "ask"),
+		(True, [], ask, "ask", "auto"),
+		(True, [], ask, "deny", "bypassPermissions"),
+		(True, [], ask, "deny", "dontAsk"),
+		(True, [], ask, "deny", None),
+		# free: about a minute of runs in half an hour
+		(False, [], run, "deny"),
+		(False, [], marked, None),
+		(False, [], ask, None),
+		(False, [(300, 20, marked), (200, 20, marked)], marked, None),
+		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], marked, "deny"),
+		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], ask, "ask"),
+		(False, [(300, 20, marked), (200, 20, marked), (100, 25, marked)], "git status" + light, None),
+		(False, [(300, 200, ask)], ask, "ask"),  # ask-owner while free is the marker: it counts too
+		(False, [(300, 200, ask)], marked, "deny"),
+		(False, [(3000, 900, marked), (1900, 60, marked)], marked, None),  # longer ago
+		(False, [(1860, 130, marked)], marked, "deny"),  # 70 s of it within the half hour
+		(False, [(900, 600, "git log" + light), (300, 200, "sleep 200" + light)], marked, None),  # not runs
+		(False, [(900, 600, run), (300, 200, "ssh evo-x2 'pytest'" + light)], marked, None),  # refused; elsewhere
+		(False, [(200, 90, marked, "bg")], marked, "deny"),
+		(False, [(200, 10, marked, "bg")], marked, None),
+		(False, [(90, None, marked, "bg")], marked, "deny"),  # still running
+		(False, [(4000, None, marked, "bg")], marked, None),  # never ended: lost
+		(False, [(1, None, marked)] * 3, marked, None),
+		(False, [(1, None, marked)] * 4, marked, "deny"),  # started together
+	]
+
+def state_self_test():
+	"""state_cases that come out wrong, each run in a rig folder of its own; none on Windows, which has no flock."""
+	global RIG
+	import tempfile
+	try:
+		import fcntl
+	except ImportError:
+		return [], 0
+	bad, cases, before = [], state_cases(), RIG
+	for held, calls, command, want, *mode in cases:
+		with tempfile.TemporaryDirectory() as RIG:
+			with open(os.path.join(RIG, ".rig.lock"), "w") as lock, open(os.path.join(RIG, "t.jsonl"), "w") as t:
+				t.write(transcript(calls))
+				t.flush()
+				os.utime(t.name, (T0, T0))
+				if held:
+					fcntl.flock(lock, fcntl.LOCK_EX)
+					with open(os.path.join(RIG, "RIG_BUSY"), "w") as f:
+						f.write("someone tag since 2026-12-27 20:24:58 rigpid=1 job=tag-1 pid=1 pidstart=1\n")
+				data = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/", "transcript_path": t.name}
+				data["permission_mode"] = mode[0] if mode else "default"
+				r = decide(data, T0)
+		if (r and r[0]) != want:
+			bad.append(("%s, %d calls before: %s" % ("held" if held else "free", len(calls), command), want, r))
+	RIG = before
+	return bad, len(cases)
+
 def self_test():
 	import tempfile
 	bad = []
@@ -1584,7 +2444,7 @@ def self_test():
 		if bool(r) != h:
 			bad.append((c, h, r))
 	n = len(CASES)
-	for case in file_cases():
+	for case in file_cases() + script_cases():
 		files, c, h = case[:3]
 		where = case[3] if len(case) > 3 else None
 		n += 1
@@ -1595,6 +2455,8 @@ def self_test():
 				with open(p, "w") as f:
 					if isinstance(text, str):
 						f.write(text)
+						if text.startswith("#!"):
+							os.chmod(p, 0o755)
 					else:
 						f.truncate(text * 10**6)  # a sparse file: its size only
 			cmd = c % {"root": root.replace("\\", "/")} if "%(root)s" in c else c  # a shell line: / even on Windows
@@ -1605,6 +2467,10 @@ def self_test():
 				bad.append((cmd, h, r))
 	for c, h, r in bad:
 		print("FAIL (expected %s): %r -> %r" % ("heavy" if h else "light", c, r))
+	wrong, more = state_self_test()
+	for c, h, r in wrong:
+		print("FAIL (expected %s): %s -> %r" % (h, c, r))
+	bad, n = bad + wrong, n + more
 	print("%d of %d cases right" % (n - len(bad), n))
 	return 1 if bad else 0
 
