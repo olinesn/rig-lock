@@ -38,7 +38,25 @@ git clone https://github.com/olinesn/rig-lock.git
 - **on the Windows lab PCs** (ChronicRecord, DoublePoke, vm-oline, and the ones `rig-hosts.txt` marks `win`): any python over `ssh` outside a rig job, since their `rig.py` counts any `python.exe` as GPU use (`rig.py status`, `python --version` and PowerShell probes stay allowed).
 - **a large transfer onto a lab machine:** over `ssh`, a `curl`, `wget`, `aria2c` or `Invoke-WebRequest` to a file (or into `tar`, `tee`, `dd`), a `docker`, `hf`, `ollama`, `gh release` or `gh run` download, or an `scp`/`rsync` from another machine or onto another lab machine (whose rig then counts); from the Mac, an `scp`, `rsync` or `ssh ... < file` of 100 MB or more ([below](#large-transfers)).
 
-A command that is light, or must run outside the lock, passes with `# rig: skip <why>` anywhere in it, except a large transfer and a LUC3D test: every LUC3D test on the Mac goes through the lock, however small, so a test script handed to `node`, `bun` or `deno` under a LUC3D checkout's `tests/` or `scripts/bench/` (browser benches), a headed run through its `scripts/browser-lock.mjs` (unless that takes the rig itself), or its `validate_slp_sleap_compat.py` is refused outside `rig.sh run` even with the marker. A LUC3D checkout is a folder whose git remote is `talmolab/luc3d` or `olinesn/luc3d`, or that has its layout (`index.html`, `pose/`, `ui/`, `tests/e2e/`), worktrees included; LUC3D's `server.py` on its own is not a test. Off macOS, or without `~/sleap-bench/rig.py`, the hook does nothing, and any error in it lets the command run. `python3 hooks/rig-lock-check.py --self-test` checks it against its cases; `tests/test_hook.py` runs that in CI.
+On the Mac, a command is judged by what it runs, wrappers and loops taken off (`nice -n 15`, `env -u X`, `caffeinate -t 60`, `timeout -k 5 60`, `uv run`, `for ... do`): by the program's name, by a script's name, and by what the script's text runs. A script that imports or starts pytest, a project's test modules, a heavy program, or another script that does, counts as that. Git, `gh`, `ruff`, reading and editing files, small helper scripts, syntax checks (`bash -n`, `node --check`) and test runners that only list (`pytest --collect-only`) pass. Not seen: code given on the command line or on the input (`python -c`, `python - <<EOF`, which sessions use to edit files), names a script puts together as it runs, and `make`'s or `npm`'s own targets.
+
+Off macOS, or without `~/sleap-bench/rig.py`, the hook does nothing, and any error in it lets the command run. `python3 hooks/rig-lock-check.py --self-test` checks it against its cases; `tests/test_hook.py` runs that in CI.
+
+### The marker: `# rig: skip <why>`
+
+`# rig: skip <why>` anywhere in a command says that the run is light, or must go outside the lock. That is the session's own word, so what it excuses is limited:
+
+| The run | The Mac's rig is held | The Mac's rig is free |
+|---|---|---|
+| on the Mac: a test, a benchmark, a build, or a script that runs one | refused; the refusal says who holds the rig and how to queue | passes, for about a minute of such runs per session in any half hour; after that, refused |
+| on the Mac: a LUC3D test | refused | refused |
+| on a lab machine | passes | passes |
+| a large transfer onto a lab machine | refused ([below](#large-transfers)) | refused |
+
+- **Only the owner can let a run start beside a held rig.** `# rig: ask-owner <why>` works as the marker does, and where the marker isn't enough the hook answers `ask`: Claude Code shows the command and the reason in its permission prompt and waits for a person (in auto mode too, where a hook's `ask` isn't left to the classifier). In `bypassPermissions` and `dontAsk`, or a mode the hook doesn't know, no person may see the question, so it refuses.
+- **The minute is measured, not declared.** The hook adds up the session's marked runs on the Mac from its transcript, its helper agents' and background runs included, each from its start to its end. It can't know a run's length before it ends, so one long first run passes and uses up the half hour.
+- **Whether the rig is held** it reads from the lock's own files (`RIG_BUSY` and the lock on `.rig.lock`), without starting `rig.py`.
+- **A LUC3D test** goes through the lock however small: a test script handed to `node`, `bun` or `deno` under a LUC3D checkout's `tests/` or `scripts/bench/` (browser benches), a headed run through its `scripts/browser-lock.mjs` (unless that takes the rig itself), or its `validate_slp_sleap_compat.py`. A LUC3D checkout is a folder whose git remote is `talmolab/luc3d` or `olinesn/luc3d`, or that has its layout (`index.html`, `pose/`, `ui/`, `tests/e2e/`), worktrees included; LUC3D's `server.py` on its own is not a test.
 
 ### Large transfers
 

@@ -6,8 +6,19 @@ it runs on.
 Several Claude sessions share this Mac and the lab machines; SpikeGLX, DAS, Bonsai/Wine tests, test suites,
 benchmarks, builds and inference run at the same time spoil each other's timings and results (rule: ~/.claude/CLAUDE.md,
 "This MacBook: one test run at a time"). When a Bash command starts such a run outside the lock, this hook stops it
-(MODE "deny") and tells the session how to run it under the lock, or how to say it may run outside it:
-`# rig: skip <why>` anywhere in the command. MODE "warn" lets the command run and only tells the session.
+(MODE "deny") and tells the session how to run it under the lock. MODE "warn" lets the command run and only tells the
+session.
+
+`# rig: skip <why>` anywhere in the command says a run is light and may go outside the lock. For a run on this Mac that
+is a session's own word about everybody's machine, and a session once used it for two long series of short tests beside
+another's run, so it counts for little:
+  - while this Mac's rig is held it excuses no run on it. Only the owner can: `# rig: ask-owner <why>` makes the hook
+    answer "ask", and Claude Code then puts the command to the person at the prompt (not to auto mode's classifier). In
+    a permission mode where no one may see that question (ASKING_MODES) the hook refuses instead;
+  - while the rig is free it excuses LIGHT_S (a minute) of runs per session in any LIGHT_WINDOW (half an hour). The
+    hook adds up what the session's transcript shows: each such call from its start to its end, its helper agents' and
+    the background ones among them. One run's length isn't known before it ends, so the first long one passes.
+For a run on a lab machine the marker works as it did, whoever holds this Mac's rig.
 
 It also holds a large transfer onto a lab machine, which loads the disk however little CPU it uses, so the marker does
 not excuse one: over ssh, a curl, wget, aria2c or Invoke-WebRequest to a file (or into tar, tee, dd), a docker, hf,
@@ -28,9 +39,13 @@ checkout is a folder whose git remote is talmolab/luc3d or olinesn/luc3d, or tha
 ui/, tests/e2e/), worktrees included; the hook finds it from the script's path, after the command's cd. LUC3D's
 server.py on its own is not a test.
 
-On this Mac it looks at what each command of the line runs: the program (after wrappers such as env, time, nohup,
-timeout, uv run), a script handed to an interpreter (bash x.sh, python x.py, node x.mjs), and python -m modules; the
-lock is `~/sleap-bench/rig.sh run ... -- <command>`.
+On this Mac it looks at what each command of the line runs: the program (after wrappers such as env -u X, nice -n 15,
+timeout -k 5 60, uv run, a loop's do), a script handed to an interpreter (bash x.sh, python x.py, node x.mjs) or run by
+its path, and python -m modules; the lock is `~/sleap-bench/rig.sh run ... -- <command>`. A script counts by its name
+(SCRIPTS) or by what its text runs: one that imports or starts pytest, a project's test modules, a heavy program, or
+another script that does, a few levels down. Not seen: code given on the command line or on the input (python -c,
+python - <<EOF, which sessions use to edit files), what a program built from this text starts, names a script puts
+together as it runs, make's and npm's other targets, and a script made by a program earlier in the same command.
 
 On a lab machine with its own rig lock (RIG_HOSTS: the EVO-X2, Jetson, vm-oline, ChronicRecord, DoublePoke, and the
 hosts in ~/.claude/hooks/rig-hosts.txt; not a Slurm cluster, whose jobs Slurm queues) it looks at:
@@ -477,9 +492,15 @@ def unwrapped(cmd):
 
 TEST_FILE = re.compile(r"(?:^|[\\/])(?:test_[^\\/]*|[^\\/]*_test|conftest)\.py$")
 TEST_MODULE = re.compile(r"(?:^|\.)(?:tests|test_\w+|\w+_test|conftest)(?:\.|$)")
+HAS_TESTS = re.compile(r"(?m)^\s*(?:(?:async\s+)?def test|class Test|(?:import|from)\s+(?:pytest|unittest)\b)")
 # Python packages that are a test runner or a heavy program
 HEAVY_PACKAGES = {"pytest", "kilosort", "das", "keypoint_moseq", "sleap", "sleap_nn", "playwright"}
 MORE_PROGRAMS = ["tox", "nox", "hyperfine", "ctest"]
+# What makes a test runner only list things: with the marker no way out while the rig is held, these must not be refused
+LISTS = {"pytest": {"--collect-only", "--co", "--fixtures", "--markers", "--setup-plan", "--help", "-h", "--version"},
+	"tox": {"-l", "--listenvs", "list", "l", "config", "c", "--showconfig", "--help", "-h", "--version"},
+	"nox": {"-l", "--list", "--help", "-h", "--version"}, "ctest": {"-N", "--show-only", "--help", "--version"}}
+LISTS["py.test"] = LISTS["pytest"]
 READ_AT_MOST = 40  # scripts and modules read for one command: the hook has 10 s
 
 def heavy_here(cmd, ctx, depth=0, seen=None):
@@ -517,10 +538,11 @@ def heavy_here(cmd, ctx, depth=0, seen=None):
 		return python_here(args, ctx, depth, seen)
 	if n in ("node", "bun", "deno", "tsx"):
 		return node_here(n, args, ctx, depth, seen)
-	why = heavy(cmd)
-	p = matches(prog, MORE_PROGRAMS)
-	if why or p and not any(a in ("--version", "--help", "-h") for a in args):
-		return why or "the program %s" % n
+	if LISTS.get(n, set()) & set(args):
+		return None
+	why = heavy(cmd) or matches(prog, MORE_PROGRAMS) and "the program %s" % n
+	if why:
+		return why
 	if "/" in prog or prog.endswith((".sh", ".py")):  # a script run by its path
 		path, text = ctx.script(prog)
 		first = (text or "").split("\n", 1)[0]
@@ -612,8 +634,10 @@ def python_here(args, ctx, depth, seen):
 			continue
 		if name_of(a) in ("rig.py", "rig.sh") or {"--help", "--version"} & set(args[j + 1:j + 3]):
 			return None
-		if TEST_FILE.search(a):
-			return "the test module %s" % name_of(a)
+		if TEST_FILE.search(a):  # a helper can have such a name too: its text decides, if it is there to read
+			text = ctx.script(a)[1]
+			if text is None or HAS_TESTS.search(text):
+				return "the test module %s" % name_of(a)
 		return heavy(["python", a] + args[j + 1:]) or python_file(a, ctx, depth, seen)
 	return None
 
@@ -625,6 +649,8 @@ def module_here(args, ctx, depth, seen):
 		while rest and rest[0] != "-m" and rest[0].startswith("-"):
 			rest = rest[2 if rest[0] in ("-o", "-s", "--rcfile", "--source", "--data-file") else 1:]
 		return python_here(rest, ctx, depth, seen)
+	if LISTS.get(name, set()) & set(rest):
+		return None
 	why = heavy(["python", "-m", name] + rest)
 	if why:
 		return why
@@ -1637,7 +1663,10 @@ def check(command, ctx=None, hosts=None, wins=None, transfers=True, excused=None
 			return None, why
 		if skip and excused is None:
 			continue
-		why = heavy_here(cmd, ctx, 0, read_so_far)
+		try:
+			why = heavy_here(cmd, ctx, 0, read_so_far)
+		except Exception:  # reading a script broke: judge by the names, as without it
+			why = heavy(cmd)
 		if why and (not skip or "a LUC3D test" in why):
 			return None, why
 		if why:
@@ -1711,6 +1740,8 @@ def marked_runs(path, since):
 	for line in lines:
 		if b"rig:" in line and b'"tool_use"' in line and b'"assistant"' in line:
 			r = json.loads(line)
+			if r.get("type") != "assistant":
+				continue  # a log of what was sent to the API repeats the call, without its time
 			for x in (r.get("message") or {}).get("content") or []:
 				i = x.get("input") if isinstance(x, dict) and x.get("name") == "Bash" else None
 				if i and SKIP.search(i.get("command") or ""):
@@ -1751,8 +1782,8 @@ def light_seconds(data, now):
 		except (OSError, ValueError):
 			continue
 		for i, (start, end, command, cwd) in runs.items():
-			if i == data.get("tool_use_id") or start is None or (end or now) < since:
-				continue
+			if i == data.get("tool_use_id") or start is None or (end or start) < since:
+				continue  # this call; or over, or lost (no end since the app was restarted), before the window
 			excused = []
 			check(command, Ctx(cwd=cwd), set(), set(), False, excused)
 			if excused:
@@ -1961,6 +1992,10 @@ CASES = [  # (command, heavy?)
 	("caffeinate -t 60 sleep 60", False),
 	("timeout -k 5 60 ruff check .", False),
 	("nice -n 15 ~/sleap-bench/rig.sh run --log-dir x me t -- pytest", False),
+	("python -m pytest --collect-only -q tests | tail -3", False),
+	("pytest --co -q; tox list; nox -l", False),
+	("tox -e py312", True),
+	("hyperfine ./x", True),
 	("perl -e 'print 1' pytest", False),
 	("command -v pytest", False),
 	("for f in tests/*.py; do wc -l $f; done", False),
@@ -2242,6 +2277,8 @@ def script_cases():
 	def py(code, h, command="python s.py"):
 		return {"s.py": code, "tests/test_x.py": "import pytest\n", "helper.py": "import json\n", "suite.py":
 			"from tests import test_x\n", "lazy.py": "def f():\n\timport pytest\n", "run.sh": "pytest -q\n"}, command, h
+	def named(name, code, h):
+		return {name: code}, "python " + name, h
 	def sh(code, h, command="bash s.sh"):
 		return {"s.sh": code, "s.py": "import tests.test_x\n", "light.py": "print(1)\n"}, command, h
 	return [
@@ -2254,6 +2291,8 @@ def script_cases():
 		py("import runpy\nrunpy.run_path('tests/test_x.py')\n", True),
 		py("from sleap_nn.predict import run\n", True),
 		py("import unittest\nunittest.main()\n", True),
+		named("fix_test.py", "p = 'x.py'\nopen(p, 'w').write(open(p).read().replace('def test_a', 'def test_b'))\n", False),
+		named("check_test.py", "def test_a():\n\tassert 1\ntest_a()\n", True),
 		py("import suite\n", True),  # the module beside it imports the tests
 		py("match x:\n\tcase 1: pass\nimport pytest\nprint 'x'\n", True),  # can't be parsed: its import lines
 		py("import helper, json, numpy.testing\nfrom unittest import mock\nprint('import pytest; pytest.main()')\n", False),
@@ -2352,6 +2391,7 @@ def state_cases():
 		(False, [(200, 90, marked, "bg")], marked, "deny"),
 		(False, [(200, 10, marked, "bg")], marked, None),
 		(False, [(90, None, marked, "bg")], marked, "deny"),  # still running
+		(False, [(4000, None, marked, "bg")], marked, None),  # never ended: lost
 		(False, [(1, None, marked)] * 3, marked, None),
 		(False, [(1, None, marked)] * 4, marked, "deny"),  # started together
 	]

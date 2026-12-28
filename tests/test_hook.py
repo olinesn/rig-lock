@@ -1,7 +1,7 @@
 """Claude Code's rig-lock hook (hooks/rig-lock-check.py): its own self-test, the local file of lab machines it reads,
 and hooks/install.sh, which links the live hook to a checkout's copy. None runs rig.py or looks at the machine's
 load, so they are not marked 'alone'."""
-import importlib.util, os, re, shutil, subprocess, sys
+import importlib.util, json, os, re, shutil, subprocess, sys
 
 import pytest
 
@@ -54,8 +54,9 @@ def test_self_test_passes_every_case():
 	assert r.returncode == 0, r.stdout + r.stderr
 	m = re.search(r"^(\d+) of (\d+) cases right$", r.stdout, re.M)
 	assert m and m.group(1) == m.group(2), r.stdout
-	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 79 for large transfers
-	assert int(m.group(2)) >= 249
+	# 139 when it came into this repository; 29 more for LUC3D tests and the marker, 79 for large transfers, 119 for
+	# wrappers, scripts and the marker while the rig is held (fewer on Windows, which has no flock)
+	assert int(m.group(2)) >= (368 if sys.platform != "win32" else 334)
 
 
 def make_luc3d(root):
@@ -68,7 +69,7 @@ def make_luc3d(root):
 
 def decision(hook, monkeypatch, tmp_path, command, cwd):
 	"""What the hook's main() prints for a Bash command run in cwd, as if on this Mac with rig.py installed."""
-	import io, json
+	import io
 	rig = tmp_path / "rig"
 	rig.mkdir(exist_ok=True)
 	(rig / "rig.py").write_text("")
@@ -128,6 +129,188 @@ def test_an_error_in_judging_transfers_leaves_the_rest_of_the_hook_working(hook,
 	assert decision(hook, monkeypatch, tmp_path, DOWNLOAD, tmp_path) is None
 	d = decision(hook, monkeypatch, tmp_path, TRAIN.replace("linuxbox", "evo-x2"), tmp_path)
 	assert d["permissionDecision"] == "deny"
+
+
+# --- the marker, the lock and what a script runs -----------------------------------------------------------------
+
+RUN = "python -m pytest -q x.py"
+MARKED = RUN + "  # rig: skip light"
+HOLDER = """import os, sys
+import rig
+lock = rig.Flock()
+lock.acquire("someone", "screen-test", True)
+lock.record("screen-test-1", os.getpid())
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.fixture
+def held(hook, tmp_path):
+	"""This Mac's rig (tmp_path/rig, where decision() looks), held as rig.py itself holds it: its own lock class, in
+	another process. Call it to let go."""
+	pytest.importorskip("fcntl")
+	root = tmp_path / "rig"
+	root.mkdir()
+	p = subprocess.Popen([sys.executable, "-c", HOLDER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+		env=dict(os.environ, RIG_ROOT=str(root), PYTHONPATH=os.path.dirname(HOOKS)))
+	assert p.stdout.readline() == "held\n"
+
+	def let_go():
+		p.stdin.close()
+		p.wait(20)
+	yield let_go
+	if p.poll() is None:
+		let_go()
+
+
+def test_while_the_rig_is_held_the_marker_excuses_no_run_here(hook, held, monkeypatch, tmp_path):
+	go = lambda command: decision(hook, monkeypatch, tmp_path, command, tmp_path)
+	for command in (MARKED, RUN, "nice -n 15 " + MARKED):
+		d = go(command)
+		assert d["permissionDecision"] == "deny"
+		why = d["permissionDecisionReason"]
+		assert "someone screen-test since " in why and "rigpid" not in why  # who holds it
+		assert "rig.sh run --log-dir <folder> <session name> <tag> -- <command>" in why  # how to queue
+		assert "# rig: skip <why>" not in why and "excuses no run" in why  # the marker is not suggested
+	# under the lock, on a lab machine, and what is no run: as before
+	assert go("~/sleap-bench/rig.sh run --log-dir l me t -- " + RUN) is None
+	assert go(TRAIN.replace("linuxbox", "evo-x2") + "  # rig: skip light") is None
+	for command in ("git status", "gh pr view 3", "ruff check .", "~/sleap-bench/rig.sh status", "cat tests/test_x.py",
+			"python3 - <<'EOF'\np = 'tests/test_x.py'\nopen(p, 'a').write('import pytest')\nEOF"):
+		assert go(command) is None
+	held()
+	assert go(MARKED) is None  # let go: the marker works again
+	assert "# rig: skip <why>" in go(RUN)["permissionDecisionReason"]
+
+
+@posix
+def test_a_killed_rig_py_whose_job_runs_on_still_holds_the_rig(hook, monkeypatch, tmp_path):
+	rig = tmp_path / "rig"
+	rig.mkdir()
+	(rig / ".rig.lock").write_text("")
+	line = "someone t since 2026-12-27 20:24:58 rigpid=1 job=t-1 pid=%d pidstart=1\n"
+	(rig / "RIG_BUSY").write_text(line % os.getpid())
+	assert decision(hook, monkeypatch, tmp_path, MARKED, tmp_path)["permissionDecision"] == "deny"
+	ended = subprocess.Popen([sys.executable, "-c", ""])
+	ended.wait()
+	(rig / "RIG_BUSY").write_text(line % ended.pid)  # stale
+	assert decision(hook, monkeypatch, tmp_path, MARKED, tmp_path) is None
+
+
+def test_only_the_owner_can_let_a_run_start_beside_a_held_rig(hook, held, monkeypatch, tmp_path):
+	monkeypatch.setattr(hook, "RIG", str(tmp_path / "rig"))
+	def go(mode, command=RUN + "  # rig: ask-owner they said it may"):
+		return hook.decide({"tool_input": {"command": command}, "cwd": str(tmp_path), "permission_mode": mode}, 0)
+	for mode in ("default", "acceptEdits", "plan", "auto"):
+		answer, why = go(mode)
+		assert answer == "ask" and "someone screen-test" in why  # Claude Code asks them, in its own prompt
+	for mode in ("bypassPermissions", "dontAsk", "a mode of a later version", None):  # nobody would see the question
+		assert go(mode)[0] == "deny"
+	luc = make_luc3d(tmp_path / "luc3d")
+	assert go("auto", "cd %s && node tests/test-x.mjs  # rig: ask-owner" % luc.as_posix())[0] == "deny"
+
+
+@posix
+def test_the_marker_is_for_a_minute_of_runs_in_half_an_hour(hook, monkeypatch, tmp_path):
+	"""19 runs of 20 s, one every 50 s (a real series, which nothing noticed), on a simulated clock."""
+	monkeypatch.setattr(hook, "RIG", str(tmp_path))  # no RIG_BUSY: free
+	log, done, let_through = tmp_path / "s.jsonl", [], []
+	data = {"tool_input": {"command": MARKED}, "cwd": str(tmp_path), "transcript_path": str(log)}
+	def at(now):
+		log.write_text(hook.transcript([(now - t, 20, MARKED) for t in done], now))
+		os.utime(str(log), (now, now))
+		return hook.decide(data, now)
+	for k in range(19):
+		now = hook.T0 + 50 * k
+		r = at(now)
+		if r is None:
+			done.append(now)
+			let_through.append(k)
+	assert let_through == [0, 1, 2]
+	assert r[0] == "deny" and "took 60 s" in r[1] and "it is free" not in r[1] and "which is free" in r[1]
+	assert at(hook.T0 + 1700)[0] == "deny"
+	assert at(hook.T0 + 1815) is None  # part of the first run is out of the window
+
+
+@posix
+def test_runs_of_a_sessions_helper_agents_count_as_its_own(hook, monkeypatch, tmp_path):
+	monkeypatch.setattr(hook, "RIG", str(tmp_path))
+	(tmp_path / "s.jsonl").write_text(hook.transcript([(500, 30, MARKED)]))
+	agents = tmp_path / "s" / "subagents"
+	agents.mkdir(parents=True)
+	data = {"tool_input": {"command": MARKED}, "cwd": str(tmp_path), "transcript_path": str(tmp_path / "s.jsonl")}
+	assert hook.decide(data, hook.T0) is None
+	(agents / "agent-a.jsonl").write_text(hook.transcript([(400, 40, MARKED)]))
+	for p in (tmp_path / "s.jsonl", agents / "agent-a.jsonl"):
+		os.utime(str(p), (hook.T0, hook.T0))
+	assert hook.decide(data, hook.T0)[0] == "deny"
+
+
+def test_a_real_transcripts_runs_are_measured(hook):
+	"""tests/data/bash-calls.jsonl: Claude Code's own records of two marked calls, their text blanked. The time a call
+	waited for permission isn't the run's, and a background call ends with its notification."""
+	path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bash-calls.jsonl")
+	runs = hook.marked_runs(path, 0)
+	took = {i: round(end - start, 1) for i, (start, end, command, cwd) in runs.items()}
+	assert took == {"toolu_foreground": 9.7, "toolu_background": 207.8}
+	now = hook.seconds_of("2026-12-28T01:16:00.000Z")
+	assert round(hook.light_seconds({"transcript_path": path}, now)) == 10  # the background one was days before
+
+
+def test_a_transcript_that_cannot_be_read_stops_nothing(hook, monkeypatch, tmp_path):
+	monkeypatch.setattr(hook, "RIG", str(tmp_path))
+	(tmp_path / "s.jsonl").write_text('{"type":"assistant","name":"Bash" "tool_use" rig: broken\n')
+	for path in (str(tmp_path / "s.jsonl"), str(tmp_path / "none.jsonl"), None):
+		assert hook.decide({"tool_input": {"command": MARKED}, "cwd": str(tmp_path), "transcript_path": path}, 0) is None
+
+
+def test_only_the_end_of_a_long_transcript_is_read(hook, tmp_path):
+	log = tmp_path / "s.jsonl"
+	filler = json.dumps({"type": "user", "timestamp": "2026-12-01T00:00:00.000Z", "message": "x" * 1000}) + "\n"
+	log.write_text(filler * 20000 + hook.transcript([(100, 20, MARKED)]))
+	lines = hook.tail_since(str(log), hook.T0 - 1800)
+	assert sum(map(len, lines)) < 3 << 20
+	assert len(hook.marked_runs(str(log), hook.T0 - 1800)) == 1
+
+
+def test_a_script_is_judged_by_what_it_runs(hook, monkeypatch, tmp_path):
+	"""A scratch script that imports a project's tests and runs them many times, as python <script> <from> <to>."""
+	(tmp_path / "tests").mkdir()
+	(tmp_path / "tests" / "test_x.py").write_text("def test_a(): pass\n")
+	script = tmp_path / "scratch" / "search.py"
+	script.parent.mkdir()
+	script.write_text("import sys\nsys.path.insert(0, 'tests')\nimport test_x\nfor i in range(*map(int, sys.argv[1:])):\n"
+		"\ttest_x.test_a()\n")
+	command = "nice -n 15 python %s 7 12" % script.as_posix()
+	d = decision(hook, monkeypatch, tmp_path, command, tmp_path)
+	assert d["permissionDecision"] == "deny" and "search.py, which imports the test module test_x" in d["permissionDecisionReason"]
+	assert decision(hook, monkeypatch, tmp_path, "~/sleap-bench/rig.sh run --log-dir l me t -- " + command, tmp_path) is None
+	script.write_text("import json, sys\nprint(json.dumps(sys.argv), 'import test_x')\n")
+	assert decision(hook, monkeypatch, tmp_path, command, tmp_path) is None
+
+
+def test_an_error_in_reading_a_script_leaves_the_names_judged(hook, monkeypatch, tmp_path):
+	def broken(*args, **kwargs):
+		raise RuntimeError("broken")
+	monkeypatch.setattr(hook, "python_here", broken)
+	assert decision(hook, monkeypatch, tmp_path, RUN, tmp_path)["permissionDecision"] == "deny"
+	assert decision(hook, monkeypatch, tmp_path, "python x.py", tmp_path) is None
+
+
+def test_an_error_in_reading_a_script_or_the_lock_lets_the_command_run(tmp_path):
+	"""The hook as Claude Code starts it, with its script reader and its lock reader broken."""
+	(tmp_path / "rig.py").write_text("")
+	code = open(HOOK, encoding="utf-8").read().replace('sys.platform != "darwin"', "False")
+	for name, command in (("def python_file(", "python x.py"), ("def rig_holder(", MARKED)):
+		assert name in code
+		broken = tmp_path / "hook.py"
+		broken.write_text(re.sub(re.escape(name) + r"[^\n]*\n", lambda m: m.group(0) + "\traise RuntimeError('broken')\n", code),
+			encoding="utf-8")
+		r = subprocess.run([sys.executable, str(broken)], input=json.dumps({"tool_name": "Bash", "tool_input": {
+			"command": command}, "cwd": str(tmp_path)}), capture_output=True, text=True, timeout=60,
+			env=dict(os.environ, RIG_ROOT=str(tmp_path)))
+		assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
 
 
 @pytest.fixture
