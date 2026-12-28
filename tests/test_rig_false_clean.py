@@ -194,6 +194,17 @@ def test_windows_counts_programs_too_short_lived_to_be_seen(tmp_path):
 	assert own.cpu < busy.cpu - 0.3, (own.cpu, busy.cpu, riglib.load_text(own, 6))
 
 
+def test_windows_cpu_count_leaves_interrupts_out(monkeypatch):
+	# They belong to no program: with them, a job's own disk and camera traffic would be load outside it
+	import struct
+	windows_ = pytest.importorskip("rig_windows")
+	# Two CPUs, in 1/10,000,000 s: idle, kernel (which holds idle, deferred calls and interrupts), user, deferred, interrupts
+	cpus = [(80, 95, 20, 3, 2), (50, 70, 40, 6, 4)]
+	monkeypatch.setattr(windows_, "system_information", lambda cls, size: b"".join(
+		struct.pack("<5qII", *(int(x * 1e7) for x in cpu), 7, 0) for cpu in cpus) if cls == 8 else None)
+	assert windows_.cpu_busy() == (95 - 80 - 5 + 20) + (70 - 50 - 10 + 40)
+
+
 # A job that ends before the first look, and the last moments of any job
 
 class Looks:

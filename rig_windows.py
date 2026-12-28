@@ -110,7 +110,6 @@ if os.name == "nt":
 	GetCurrentProcess = api(k32, "GetCurrentProcess", H)
 	GetExitCodeProcess = api(k32, "GetExitCodeProcess", BOOL, H, ctypes.POINTER(DWORD))
 	GetProcessTimes = api(k32, "GetProcessTimes", BOOL, H, PULL, PULL, PULL, PULL)
-	GetSystemTimes = api(k32, "GetSystemTimes", BOOL, PULL, PULL, PULL)
 	DuplicateHandle = api(k32, "DuplicateHandle", BOOL, H, H, H, ctypes.POINTER(H), DWORD, BOOL, DWORD)
 	GetFileType = api(k32, "GetFileType", DWORD, H)
 	CreateToolhelp32Snapshot = api(k32, "CreateToolhelp32Snapshot", H, DWORD, DWORD)
@@ -193,12 +192,20 @@ def process_table():
 		off += step
 
 def cpu_busy():
-	"""The CPU s all of Windows has used (a running count, programs that have ended included), or None. With more than
-	64 logical CPUs Windows may count this program's group of them only: less than all, never more."""
-	idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
-	if not GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+	"""The CPU s that programs have used on all of Windows (a running count, those that have ended included), or None.
+	Without the time of interrupts and deferred procedure calls, which belongs to no program and which a job's own disk
+	and cameras cause (0.16 cores on a Dell OptiPlex 7060 writing 477 MB/s). With more than 64 logical CPUs Windows
+	may count this program's group of them only: less than all, never more."""
+	size = 48  # SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, one for each logical CPU
+	try:
+		buf = system_information(8, size * (os.cpu_count() or 1))
+	except OSError:
 		return None
-	return (kernel.value + user.value - idle.value) / 1e7  # the kernel's time holds the idle time
+	busy = 0
+	for off in range(0, len(buf) - size + 1, size):
+		idle, kernel, user, deferred, interrupts = struct.unpack_from("<5q", buf, off)
+		busy += kernel + user - idle - deferred - interrupts  # the kernel's time holds the other three
+	return busy / 1e7
 
 _disk = []  # [(query, counter)], or [None] if Windows has no disk counters
 

@@ -1818,7 +1818,7 @@ def container_tag(p):
 # s after the last look before the load can be measured again (half a PERIOD if that is less): CPU time comes in steps of
 # 1/100 s, so a look 0.04 s after the last took a program on one core for 2.7
 MIN_LOOK = 0.2
-UNSEEN_CPU = 0.25  # cores (Windows): less than this that no program seen used is interrupts, and rig.py's own nvidia-smi
+UNSEEN_CPU = 0.25  # cores (Windows): less than this that no program seen used isn't counted: rig.py's own nvidia-smi, rounding
 
 def nobody(text):
 	"""A Proc for load that belongs to no process seen."""
