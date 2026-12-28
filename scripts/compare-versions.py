@@ -8,7 +8,8 @@ the load left outside, how much of it no program could be named for, and what th
 length with, by that version's own rule (LoadTrack).
 
 Run it inside a rig run, so that no other session's job is beside it, on a machine that does what it does when nobody
-uses it: a busy moment there says more than a quiet hour. It leaves itself out of the count, and it only reads.
+uses it: a busy moment there says more than a quiet hour. It leaves itself out of the count, and the rig.py whose run
+it is in, which looks at every process as often as it does. It only reads.
 """
 
 import argparse, importlib, os, statistics, sys, time
@@ -32,6 +33,19 @@ def version(folder):
 			sys.modules.pop(name, None)
 
 
+def our_rig(rig):
+	"""The pid of the rig.py whose run this is in, or None. A run's own watcher never counts itself; here it would be one more
+	program outside. RIG_JOB is '<tag>-<its rig.py's pid>'."""
+	pid = os.environ.get("RIG_JOB", "").rpartition("-")[2]
+	procs, seen = rig.scan(), 0
+	p = procs.get(os.getpid())
+	while pid.isdigit() and p and seen < 64:  # only when this really descends from it
+		if p.pid == int(pid):
+			return p.pid
+		p, seen = procs.get(p.ppid), seen + 1
+	return None
+
+
 class Side:
 	"""One version, and what it saw."""
 
@@ -39,6 +53,7 @@ class Side:
 		self.folder, self.rig = folder, version(folder)
 		background = self.rig.background_for(args)
 		self.watch, self.track = self.rig.Watch(background=background), self.rig.LoadTrack(args, background)
+		self.watch.me |= {our_rig(self.rig)} - {None}
 		self.left, self.nameless = [], []
 
 	def look(self):

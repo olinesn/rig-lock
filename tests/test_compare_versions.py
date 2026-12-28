@@ -5,6 +5,9 @@ import os, re, shutil, subprocess, sys
 import pytest
 
 LOCK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, LOCK_DIR)
+from test_rig import rig  # noqa: E402, F401 (rig: the fixture)
+
 SCRIPT = os.path.join(LOCK_DIR, "scripts", "compare-versions.py")
 pytestmark = pytest.mark.alone  # rig.py looks at every process on the machine
 
@@ -50,6 +53,27 @@ def test_each_version_judges_the_same_looks_by_its_own_code(changed):
 	looks = [int(re.search(r"\): (\d+) looks", line).group(1)) for line in (first, second)]
 	assert looks[0] == looks[1] >= 3
 	assert first.split()[1] != second.split()[1], "both lines name the same version"
+
+
+INSIDE = '''
+import argparse, importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("compare_versions", sys.argv[1])
+compare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(compare)
+side = compare.Side(sys.argv[2], argparse.Namespace(cpu=2.0, io=50.0, strict=False))
+print("LEFT OUT", *sorted(side.watch.me - {os.getpid()}), "of", os.environ.get("RIG_JOB"))
+'''
+
+
+@pytest.mark.skipif(not sys.platform.startswith(("linux", "darwin")), reason="rig.py leaves out what started it on Windows")
+def test_the_rig_py_whose_run_it_is_in_is_left_out(rig):
+	# It looks at every process every 2 s, as this does: its CPU is no load of the machine's
+	r = rig("run", "tester", "compare", "--", sys.executable, "-c", INSIDE, SCRIPT, LOCK_DIR)
+	pid, job = re.search(r"^LEFT OUT (\d+) of (\S+)$", r.stdout, re.M).groups()
+	assert job == "compare-" + pid, r.stdout
+	alone = subprocess.run([sys.executable, "-c", INSIDE, SCRIPT, LOCK_DIR], capture_output=True, text=True,
+		env={k: v for k, v in os.environ.items() if k != "RIG_JOB"})
+	assert re.search(r"^LEFT OUT of None$", alone.stdout, re.M), alone.stdout + alone.stderr
 
 
 def test_a_folder_without_a_rig_py_is_refused(tmp_path):
