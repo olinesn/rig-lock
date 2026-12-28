@@ -189,8 +189,10 @@ echo \"push.sh exit: \$?\""
 # The steps on Windows, in PowerShell. The scripts run in a powershell of their own, so this one's 'Stop' doesn't
 # reach them, and with 'Continue' around them, so their stderr is shown, not thrown
 ps_dir="\$d = Join-Path \$HOME '$folder'"
+# V: the installed version, nothing on a machine new to the lock. Test-Path first: Select-String throws for a missing
+# file even with -ErrorAction SilentlyContinue
 ps_version="\$root = if (\$env:RIG_ROOT) { \$env:RIG_ROOT } else { 'C:\\campy_data\\live' }
-function V { \$m = Select-String -Path (Join-Path \$root 'RIG_INSTALLED') -Pattern '^version: (.*)' -ErrorAction SilentlyContinue | Select-Object -First 1; if (\$m) { \$m.Matches[0].Groups[1].Value } }"
+function V { \$p = Join-Path \$root 'RIG_INSTALLED'; if (Test-Path -LiteralPath \$p) { \$m = Select-String -LiteralPath \$p -Pattern '^version: (.*)' | Select-Object -First 1; if (\$m) { \$m.Matches[0].Groups[1].Value } } }"
 ps_run() {
 	echo "\$ErrorActionPreference = 'Continue'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path \$d '$1') $2 2>&1 | ForEach-Object { \"\$_\" }
