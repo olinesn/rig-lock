@@ -86,6 +86,22 @@ def test_one_that_ignores_the_signal_is_killed_after_the_grace(detached, tmp_pat
 
 
 @procs
+def test_apples_own_programs_are_ended_too(tmp_path):
+	# macOS shows nobody their environment, so no RIG_JOB: they are found by descent, also once what started them has ended
+	pids = tmp_path / "pids"
+	code = "import subprocess, sys, time; p = subprocess.Popen(['/bin/sh', '-c', 'sleep 60 & echo $! > \"$0\"; wait', sys.argv[1]], start_new_session=True); time.sleep(60)"
+	proc = riglib.start_job([sys.executable, "-c", code, str(pids)], dict(os.environ, RIG_JOB="apple-job"), print)
+	until(lambda: pids.exists() and pids.read_text().strip())
+	inside = int(pids.read_text())
+	try:
+		told, shared = riglib.stop_job(proc, "SIGTERM", "apple-job", grace=5.0)
+		assert not runs(inside) and not shared and inside in [p.pid for p in told]
+	finally:
+		if runs(inside):
+			os.kill(inside, signal.SIGKILL)
+
+
+@procs
 def test_other_programs_are_left_alone(detached, tmp_path):
 	# Another run's job, and a program of no run, in sessions of their own as well
 	others = [subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env), start_new_session=True)
@@ -106,6 +122,29 @@ def test_podmans_conmon_is_left_to_podman(tmp_path):
 	proc = riglib.start_job(["sleep", "60"], env, print)
 	riglib.stop_job(proc, "SIGTERM", "podman-job", grace=2.0)
 	assert proc.poll() is not None and kept.poll() is None
+
+
+@procs
+@pytest.mark.parametrize("name", ["tmux", "ssh: /tmp/cm-1234 [mux]"])
+def test_what_other_sessions_share_is_left_running(rig, tmp_path, name):
+	# A tmux server a job started passes the job's RIG_JOB on to every window opened later, by anyone. Here a shell of that
+	# name, with a program in it, both in a session of their own
+	pids = tmp_path / "pids"
+	code = "import subprocess, sys, time; subprocess.Popen([sys.argv[1], '-c', 'sleep 60 & echo $$ $! > \"%s.part\"; mv \"%s.part\" \"%s\"; wait'], " \
+		"executable='/bin/sh', start_new_session=True); time.sleep(60)" % (pids, pids, pids)
+	r = rig.popen(RIG, "run", "tester", "shared", "--", sys.executable, "-c", code, name)
+	until(lambda: pids.exists() and "pidstart=" in busy(rig))
+	server, inside = map(int, pids.read_text().split())
+	try:
+		r.terminate()
+		assert r.wait(60) == 128 + signal.SIGTERM
+		log = rig.log("shared")
+		assert runs(server) and runs(inside), log
+		assert "not stopped with the job, as others may use it: %d " % server in log, log
+	finally:
+		for pid in (inside, server):
+			if runs(pid):
+				os.kill(pid, signal.SIGKILL)
 
 
 def test_a_stop_at_an_experiment_machine_ends_them_too(detached):
