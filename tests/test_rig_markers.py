@@ -147,18 +147,31 @@ def test_old_markers_of_ended_rig_py_processes_are_removed(root, monkeypatch):
 
 # Holding back a python.exe it can't tell yet
 
+def simulated_time(monkeypatch, start_age=0.0):
+	"""The clocks Watch.holds, wait_quiet and watch read, at a time only the test and rig.py's own sleeps move, so
+	that a slow machine changes nothing: clock["t"] s since the first look, start_age s after T0 (fake's start
+	time). Ends a wait that would never end."""
+	clock = {"t": 0.0}
+	def sleep(s):
+		clock["t"] += s
+		assert clock["t"] < 60, "rig.py still waits after 60 simulated seconds"
+	monkeypatch.setattr(rig.time, "sleep", sleep)
+	monkeypatch.setattr(rig.time, "perf_counter", lambda: clock["t"])
+	monkeypatch.setattr(rig.time, "monotonic", lambda: clock["t"])
+	monkeypatch.setattr(rig, "filetime_now", lambda: T0 + int((start_age + clock["t"]) * S))
+	return clock
+
+
 def looks(monkeypatch, frames, start_age=0.2):
 	"""A Watch over frames (one {pid: Proc} per look, 2 s apart), whose processes started start_age s before
 	the first look; the users each look found."""
-	clock = {"t": 0.0}
+	clock = simulated_time(monkeypatch, start_age)
 	frames = iter(frames)
 	def scan(own=()):
 		procs = dict(next(frames))
 		procs[os.getpid()] = fake(os.getpid(), (), unsure=False)  # rig.py itself
 		return procs
 	monkeypatch.setattr(rig, "scan", scan)
-	monkeypatch.setattr(rig.time, "perf_counter", lambda: clock["t"])
-	monkeypatch.setattr(rig, "filetime_now", lambda: T0 + int((start_age + clock["t"]) * S))
 	w, found = rig.Watch(), []
 	def look():
 		found.append(sorted(p.pid for p in w.sample()[0]))
@@ -211,31 +224,34 @@ def test_a_readable_python_and_any_other_user_count_at_once(root, monkeypatch):
 
 
 def test_run_waits_for_a_python_it_cant_tell_then_starts_once_it_is_a_rig_py(root, monkeypatch):
-	# --no-wait too: it is no user yet, so the run neither starts beside it nor gives up at once
-	monkeypatch.setattr(rig, "MARK_WAIT", 0.5)
-	start = rig.filetime_now()
+	# --no-wait too: it is no user yet, so the run neither starts beside it nor gives up at once.
+	# Marked at the look 4 s after it started, the last one before MARK_WAIT. On simulated time: on GitHub's
+	# 3-core macOS runner, real looks once took longer than the wait, and the rig.py was counted
+	monkeypatch.setattr(rig, "MARK_WAIT", 5.0)
+	monkeypatch.setattr(rig, "PERIOD", 1.0)
+	clock = simulated_time(monkeypatch)
 	seen = []
 	def scan(own=()):
-		seen.append(1)
-		ssh = fake(500, (), start=start, unsure=False) if len(seen) > 4 else fake(500, start=start)
+		seen.append(clock["t"])
+		ssh = fake(500, (), unsure=False) if len(seen) > 4 else fake(500)
 		return {os.getpid(): fake(os.getpid(), (), unsure=False), 500: ssh}
 	monkeypatch.setattr(rig, "scan", scan)
 	class Args:
 		cpu, io, no_wait = 2.0, 50.0, True
 	rig.wait_quiet(rig.Watch(), Args)
-	assert len(seen) == 5
+	assert seen == [0.0, 1.0, 2.0, 3.0, 4.0]
 
 
 def test_no_wait_gives_up_on_a_python_that_never_shows_it_is_a_rig_py(root, monkeypatch, capsys):
-	monkeypatch.setattr(rig, "MARK_WAIT", 0.3)
-	start = rig.filetime_now()
-	monkeypatch.setattr(rig, "scan", lambda own=(): {os.getpid(): fake(os.getpid(), (), unsure=False), 500: fake(500, start=start)})
+	monkeypatch.setattr(rig, "MARK_WAIT", 5.0)
+	monkeypatch.setattr(rig, "PERIOD", 1.0)
+	clock = simulated_time(monkeypatch)
+	monkeypatch.setattr(rig, "scan", lambda own=(): {os.getpid(): fake(os.getpid(), (), unsure=False), 500: fake(500)})
 	class Args:
 		cpu, io, no_wait = 2.0, 50.0, True
-	t0 = time.monotonic()
 	with pytest.raises(SystemExit) as e:
 		rig.wait_quiet(rig.Watch(), Args)
-	assert e.value.code == 75 and time.monotonic() - t0 >= 0.25
+	assert e.value.code == 75 and clock["t"] == 5.0  # held for all of MARK_WAIT, and no longer
 	assert "500 gpu python.exe (command line unreadable, no rig.py marker)" in capsys.readouterr().out
 
 
@@ -249,10 +265,11 @@ class Lock:
 
 def run_ending_beside(monkeypatch, marks_itself):
 	"""The last line of a run whose last look sees pid 500 start, a python.exe it can't tell: one that marks
-	itself 3 looks later (a rig.py over ssh), or never does; and its log. Those 3 looks come about 0.4 s after
-	it starts here (a 0.2 s sleep, then 0.05 s apart), more on a loaded machine: on GitHub's 3-core macOS runner
-	they once came after the 0.5 s this test used to wait, and the rig.py was counted. So it waits 2 s"""
-	monkeypatch.setattr(rig, "MARK_WAIT", 2.0)
+	itself 3 looks later (a rig.py over ssh), or never does; and its log. On simulated time: on GitHub's 3-core
+	macOS runner, those 3 looks once took longer than the wait, and the rig.py was counted"""
+	monkeypatch.setattr(rig, "MARK_WAIT", 5.0)
+	monkeypatch.setattr(rig, "PERIOD", 1.0)
+	simulated_time(monkeypatch)
 	monkeypatch.setattr(rig, "NVSMI", None)
 	state = {"looks": 0, "start": None}
 	def scan(own=()):
