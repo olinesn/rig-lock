@@ -87,10 +87,11 @@ def test_another_users_process_shows_its_cpu_but_not_its_files():
 
 class Machine:
 	"""A made-up Mac on which a shell (600) runs a script (601) that runs a compiler (602), 1 core at work. The compiler, or
-	the compiler and then the script, end at the reading number ends from now: each reading takes a moment."""
+	the compiler and then the script, end at the reading number ends from now: each reading takes a moment. root: the
+	pids that run as root (sudo, a setuid program), whose counts macOS shows to nobody else."""
 
-	def __init__(self, order, dies):
-		self.order, self.dies, self.ends = order, dies, None
+	def __init__(self, order, dies, root):
+		self.order, self.dies, self.root, self.ends = order, dies, root, None
 		self.cpu, self.kids, self.parent = {600: 0.0, 601: 0.5, 602: 40.0}, {600: 0.0, 601: 0.0, 602: 0.0}, {600: 1, 601: 600, 602: 601}
 
 	def reading(self):
@@ -101,22 +102,26 @@ class Machine:
 					self.kids[self.parent[pid]] += self.cpu.pop(pid) + self.kids.pop(pid)
 
 	def process_table(self):
-		return [(pid, self.parent[pid], os.getuid(), self.cpu[pid], pid, "R", "/bin/p%d" % pid) for pid in self.order if pid in self.cpu]
+		return [(pid, self.parent[pid], 0 if pid in self.root else 503, self.cpu[pid], pid, "R", "/bin/p%d" % pid)
+			for pid in self.order if pid in self.cpu]
 
 	def usage(self, pid):
 		self.reading()
-		return (0, self.kids[pid]) if pid in self.cpu else (None, None)
+		return (0, self.kids[pid]) if pid in self.cpu and pid not in self.root else (None, None)
 
 	def kill(self, pid, sig):
 		self.reading()
 		if pid not in self.cpu:
 			raise ProcessLookupError(pid)
+		if pid in self.root:
+			raise PermissionError(pid)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows counts another way")
 @pytest.mark.parametrize("dies", [(602,), (602, 601)], ids=["one", "with-its-parent"])
 @pytest.mark.parametrize("order", [(600, 601, 602), (602, 601, 600)], ids=["parents-first", "parents-last"])
-def test_a_program_that_ends_during_a_look_counts_once(order, dies, monkeypatch):
+@pytest.mark.parametrize("root", [(), (602,)], ids=["ours", "as-root"])
+def test_a_program_that_ends_during_a_look_counts_once(order, dies, root, monkeypatch):
 	# ps lists it, and a moment later its parent's count of ended children has all it ever used: 41 s of CPU at one look.
 	# On a MacBook on 28 December 2026 a look showed 15.5 cores that way, of 12
 	clock = [0.0]
@@ -125,9 +130,10 @@ def test_a_program_that_ends_during_a_look_counts_once(order, dies, monkeypatch)
 	monkeypatch.setattr(riglib.time, "perf_counter", lambda: clock[0])
 	for name, value in (("getsid", lambda pid: None), ("procargs", lambda pid: None), ("open_paths", lambda pid: [])):
 		monkeypatch.setattr(rig_macos, name, value)
+	monkeypatch.setattr(riglib.os, "getuid", lambda: 503)
 	wrong = []
 	for ends in range(1, 25):
-		made_up, w, loads = Machine(order, dies), riglib.Watch(), []
+		made_up, w, loads = Machine(order, dies, root), riglib.Watch(), []
 		for name in ("process_table", "usage"):
 			monkeypatch.setattr(rig_macos, name, getattr(made_up, name))
 		monkeypatch.setattr(rig_macos.os, "kill", made_up.kill)

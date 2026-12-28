@@ -173,7 +173,7 @@ def usage(pid):
 	return ru.ri_diskio_bytesread + ru.ri_diskio_byteswritten, (ru.ri_child_user_time + ru.ri_child_system_time) * tick()
 
 def has_ended(pid):
-	"""Whether this user's pid has ended and its parent has waited for it (a zombie hasn't been waited for)."""
+	"""Whether pid has ended and its parent has waited for it (a zombie hasn't been waited for)."""
 	try:
 		os.kill(pid, 0)
 	except ProcessLookupError:

@@ -464,7 +464,7 @@ def scan_macos():
 	procs, me, args = {}, os.getuid(), {}
 	# kernel_task is the kernel, as Linux's kernel threads; zombies have ended
 	rows = [row for row in rig_macos.process_table() if row[0] != 0 and "Z" not in row[5]]
-	usage, ended = rig_macos.settled_usage([row[0] for row in rows if row[2] == me])
+	usage, ended = rig_macos.settled_usage([row[0] for row in rows])  # another user's too: it may be a child of ours (sudo)
 	for pid, ppid, uid, cpu, start, _, exe in rows:
 		if pid in ended:
 			continue
