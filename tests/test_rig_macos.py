@@ -127,6 +127,7 @@ def test_a_program_that_ends_during_a_look_counts_once(order, dies, root, monkey
 	clock = [0.0]
 	for name, value in (("MACOS", True), ("LINUX", False), ("disk_bytes", lambda: None)):
 		monkeypatch.setattr(riglib, name, value)
+	monkeypatch.setattr(riglib, "rig_macos", rig_macos, raising=False)  # rig.py imports it on a Mac only
 	monkeypatch.setattr(riglib.time, "perf_counter", lambda: clock[0])
 	for name, value in (("getsid", lambda pid: None), ("procargs", lambda pid: None), ("open_paths", lambda pid: [])):
 		monkeypatch.setattr(rig_macos, name, value)
