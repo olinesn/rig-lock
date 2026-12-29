@@ -6,7 +6,7 @@ rules, on made-up processes and events, run on any OS; whole runs need Linux and
 use, as on GitHub's Ubuntu runners, and skip themselves otherwise.
 """
 
-import os, shutil, subprocess, sys, time, types
+import io, os, re, shutil, subprocess, sys, time, types
 
 import pytest
 
@@ -203,6 +203,78 @@ def test_a_build_step_is_the_jobs_while_only_the_jobs_client_builds(machine):
 	machine[700] = fake(700, "docker buildx build -t y .", client=True)  # someone else builds too: whose step is it?
 	machine[600].cpu += 2.0
 	assert [p.pid for _, _, p in w.sample()[1].top] == [600]
+
+
+# What Docker 29.1.3's API said (docker events, 29 December 2026, Ubuntu 24.04) as its old builder ran one RUN step: the
+# step's container is made from the image so far, by its ID, and no docker run or create shows
+OLD_STEP = "622c4050fec526d99079368df1a44600b5734d1e0fe7824e2a93de80574380cf"
+OLD_BUILD_EVENTS = b"""\
+{"Type":"container","Action":"create","Actor":{"ID":"622c4050fec526d99079368df1a44600b5734d1e0fe7824e2a93de80574380cf","Attributes":{"image":"sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09","name":"crazy_stonebraker","org.opencontainers.image.version":"24.04"}},"scope":"local","time":1798573189,"timeNano":1798573189592647752}
+{"Type":"container","Action":"attach","Actor":{"ID":"622c4050fec526d99079368df1a44600b5734d1e0fe7824e2a93de80574380cf","Attributes":{"image":"sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09","name":"crazy_stonebraker","org.opencontainers.image.version":"24.04"}},"scope":"local","time":1798573189,"timeNano":1798573189592696907}
+{"Type":"network","Action":"connect","Actor":{"ID":"f0296dc0a713f5a5f0104301d28ff0be3f18d31403b70dd01eb917dc210b1a56","Attributes":{"container":"622c4050fec526d99079368df1a44600b5734d1e0fe7824e2a93de80574380cf","name":"bridge","type":"bridge"}},"scope":"local","time":1798573189,"timeNano":1798573189679614994}
+{"Type":"container","Action":"start","Actor":{"ID":"622c4050fec526d99079368df1a44600b5734d1e0fe7824e2a93de80574380cf","Attributes":{"image":"sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09","name":"crazy_stonebraker","org.opencontainers.image.version":"24.04"}},"scope":"local","time":1798573189,"timeNano":1798573189688430078}
+"""
+
+
+def client_of(pid, line, mine, ppid=1):
+	return rig.Client(pid, pid, mine, *rig.client_command(line.split()), line, ppid)
+
+
+def after_events(clients, events=OLD_BUILD_EVENTS):
+	"""A Containers of job-1's that has read events from Docker while clients ran."""
+	c = rig.Containers("job-1")
+	c.clients_now = lambda now: clients
+	c.live["docker"] = 1
+	c.read_docker(None, io.BytesIO(events), "docker.sock")
+	c.drain()
+	return c
+
+
+def test_a_step_of_dockers_old_builder_is_the_builds_who_runs_it():
+	# Without BuildKit (no buildx plugin, or DOCKER_BUILDKIT=0) a docker build runs each step in a container of its own
+	key = ("docker", OLD_STEP)
+	job = client_of(10, "docker build -t x .", True)
+	theirs = client_of(20, "docker build -t y .", False)
+	c = after_events([job])
+	assert c.verdicts[key] == (True, "started by the job's 10 (docker build -t x .)")  # its last event, a start
+	assert c.take_notes()[0] == ("CONTAINER docker 622c4050fec5 crazy_stonebraker (sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09): "
+		"the job's, created by the job's 10 (docker build -t x .)")
+	assert after_events([client_of(10, "docker-compose build web", True)]).verdicts[key][0] is True
+	assert after_events([client_of(10, "docker compose up --build", True)]).verdicts[key][0] is True
+	# Someone else's build, or one of each: outside the job
+	assert after_events([theirs]).verdicts[key] == (False, "started by 20 (docker build -t y .)")
+	assert after_events([job, theirs]).verdicts[key][0] is False
+
+
+def test_a_build_that_makes_no_containers_makes_none_the_jobs():
+	# BuildKit's builds make no container: docker build hands over to its buildx plugin, and docker compose build may to
+	# compose's, and that to buildx. A container by an image's ID that comes meanwhile is somebody else's
+	key = ("docker", OLD_STEP)
+	plugin = "/usr/libexec/docker/cli-plugins/docker-buildx buildx build -t x ."
+	kit = lambda pid, mine: [client_of(pid + 1, plugin, mine, ppid=pid), client_of(pid, "docker build -t x .", mine)]
+	assert key not in after_events(kit(10, True)).verdicts  # no client seen: the next looks decide, as before
+	compose = [client_of(12, "docker-buildx buildx bake", True, ppid=11),
+		client_of(11, "/usr/libexec/docker/cli-plugins/docker-compose compose build", True, ppid=10),
+		client_of(10, "docker compose build", True)]
+	assert key not in after_events(compose).verdicts
+	assert key not in after_events([client_of(10, "podman build .", True)]).verdicts  # its containers are no docker's
+	assert key not in after_events([client_of(10, "docker pull ubuntu", True)]).verdicts
+	# Their BuildKit build takes nothing from the job's old one, nor the job's from theirs
+	old = client_of(30, "docker build -t z .", True)
+	assert after_events(kit(20, False) + [old]).verdicts[key][0] is True
+	assert after_events(kit(10, True) + [old._replace(mine=False)]).verdicts[key][0] is False
+	# A container made from an image by its name isn't a build's step, but a program's on docker's API
+	named = OLD_BUILD_EVENTS.replace(b"sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09", b"nginx:1")
+	assert key not in after_events([client_of(10, "docker build -t x .", True)], named).verdicts
+
+
+def test_a_client_that_names_a_container_comes_before_a_build():
+	# docker run of an image by its ID, as a script does with what docker build -q printed, while someone builds
+	key, image = ("docker", OLD_STEP), "sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+	c = after_events([client_of(10, "docker run %s" % image, True), client_of(20, "docker build .", False)])
+	assert c.verdicts[key] == (True, "started by the job's 10 (docker run %s)" % image)
+	c = after_events([client_of(10, "docker build .", True), client_of(20, "docker run %s" % image, False)])
+	assert c.verdicts[key][0] is False
 
 
 def test_a_container_whose_start_is_still_on_its_way_is_waited_for(machine):
@@ -435,9 +507,13 @@ def test_a_container_someone_else_starts_during_the_run_is_outside(rig_run, tmp_
 
 
 @pytest.mark.skipif(not engine_works("docker"), reason="needs Linux and docker that this user can run")
-def test_a_docker_build_the_job_runs_is_the_jobs(rig_run, tmp_path):
-	# BuildKit runs each RUN step in a cgroup of its own, under no container: the job's while the job's client builds
+@pytest.mark.parametrize("builder", ["default", "old"])
+def test_a_docker_build_the_job_runs_is_the_jobs(rig_run, tmp_path, builder):
+	# BuildKit runs each RUN step in a cgroup of its own, under no container: the job's while the job's client builds.
+	# The old builder (all there is without docker's buildx plugin) runs it in a container that no client names
 	pull("docker")
+	if builder == "old":
+		rig_run.env["DOCKER_BUILDKIT"] = "0"
 	ctx = tmp_path / "ctx"
 	ctx.mkdir()
 	(ctx / "Dockerfile").write_text("FROM %s\nRUN %s || true\n" % (IMAGE, BUSY))
@@ -450,7 +526,35 @@ def test_a_docker_build_the_job_runs_is_the_jobs(rig_run, tmp_path):
 		# can come, and doesn't count)
 		assert not load_naming(log, "while :", "[docker build step]", "[container engine]"), log
 		assert last(log).startswith("RIG_CLEAN"), log
+		if builder == "old":
+			assert re.search(r" CONTAINER docker \w+ \w+ \(sha256:\w+\): the job's, created by the job's \d+ \(docker build ", log), log
 	finally:
+		subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+
+
+@pytest.mark.skipif(not engine_works("docker"), reason="needs Linux and docker that this user can run")
+def test_someone_elses_old_build_during_the_run_is_outside(rig_run, tmp_path):
+	pull("docker")
+	ctx = tmp_path / "ctx"
+	ctx.mkdir()
+	(ctx / "Dockerfile").write_text("FROM %s\nRUN %s || true\n" % (IMAGE, BUSY))
+	tag, started = "rig-test-their-build:%d" % os.getpid(), tmp_path / "started"
+	run = rig_run.popen("run", "tester", "theirs", "--", "bash", "-c", "touch %s; sleep 7" % started)
+	try:
+		for _ in range(600):
+			if started.exists() or run.poll() is not None:
+				break
+			time.sleep(0.1)
+		assert started.exists(), "the job didn't start"
+		subprocess.run(["docker", "build", "--no-cache", "-q", "-t", tag, str(ctx)], check=True, capture_output=True,
+			timeout=120, env=dict(os.environ, DOCKER_BUILDKIT="0"))
+		assert run.wait(60) == 0
+		log = rig_run.log("theirs")
+		assert re.search(r" CONTAINER docker .*: outside the job, created by \d+ \(docker build ", log), log
+		assert load_naming(log, "[docker container"), log
+		assert last(log).startswith("RIG_CONTAMINATED"), log
+	finally:
+		run.wait(60)
 		subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
 

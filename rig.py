@@ -138,9 +138,11 @@ no client was seen making (a detached podman run can end before Podman's event
 comes) is the job's when its processes descend from the job's: as their
 subreaper, rig.py adopts the conmon a podman run of the job's leaves behind, and
 conmon starts the container's processes. So are docker's build steps while only
-the job's clients build, and the engine's daemons (dockerd, containerd,
-buildkitd, rootless networking) while the job's clients or containers use them
-and no other client does; a client that only looks (docker ps, logs, stats,
+the job's clients build. Docker's old builder (all there is without its buildx
+plugin) runs each step in a container that no client names: whoever builds that
+way at that moment made it. The job's, too, are the engine's daemons (dockerd,
+containerd, buildkitd, rootless networking) while the job's clients or
+containers use them and no other client does; a client that only looks (docker ps, logs, stats,
 inspect, events) doesn't count. Every other container is outside the job, as
 before: one someone else made, one that was running when the run began (an
 earlier run's too: restart it inside the job), one whose maker no client shows
@@ -1089,6 +1091,7 @@ JOB_LABEL = "rig.job"  # a container labelled rig.job=<the job's RIG_JOB> is the
 RECENT = 3.0  # s the clients seen at a container's event stay candidates for its next events
 GRACE = 2.0  # s (and at least a look) a container seen before its event waits for it: on a busy machine an event comes late
 HEX_ID = re.compile(r"[0-9a-f]{64}")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 CONTAINERS_DIR = "rig-containers"  # RIG_ROOT/rig-containers/<job>.json: the running job's containers, for rig.py status
 
 def read_small(path):
@@ -1299,10 +1302,23 @@ def could_start(command, words, event):
 		return kind == "start" and named
 	return False
 
-Client = collections.namedtuple("Client", "pid start mine command words text")
+Client = collections.namedtuple("Client", "pid start mine command words text ppid", defaults=(0,))
 # A container's create, start or exec (kind) as the engines' events gave it, and the clients that could have made it:
 # the job's (job) and anyone else's (other)
 Sighting = collections.namedtuple("Sighting", "kind key name image label job other")
+
+def step_builders(clients):
+	"""The clients whose docker build could be making a container for one of its steps: those that build with Docker's old
+	builder (all there is without docker's buildx plugin; or DOCKER_BUILDKIT=0). A build through BuildKit makes none, and
+	shows: docker build (or compose build) has started the buildx plugin, docker-buildx. podman build's aren't docker's."""
+	program = {c.pid: c.text.split(" ", 1)[0].rsplit("/", 1)[-1] for c in clients}
+	parent, kit = {c.pid: c.ppid for c in clients}, set()
+	for pid in [pid for pid, name in program.items() if name == "docker-buildx"]:
+		while pid in parent and pid not in kit:  # it, and the docker and compose clients it descends from
+			kit.add(pid)
+			pid = parent[pid]
+	return [c for c in clients if program[c.pid] in ("docker", "docker-compose") and c.pid not in kit and
+		building(c.command, c.words)]
 
 def client_text(c):
 	return "%d (%s)" % (c.pid, c.text[:100])
@@ -1371,9 +1387,10 @@ class Containers:
 	ran a command in (exec). A later start whose client wasn't seen changes nothing.
 
 	Docker's build steps (BuildKit runs each RUN in a cgroup of its own) are the job's while a client of the job's builds
-	and nobody else's does; the engines' daemons (dockerd, containerd, ...), and what they start (unpigz pulling an
-	image), while the job's client or container runs and no other client is at work (one that only looks, such as
-	docker ps, logs or stats, isn't)."""
+	and nobody else's does. Docker's old builder runs each step in a container instead, made from the image so far, by its
+	ID: when no client names such a container, whoever builds that way then made it (step_builders). The engines' daemons
+	(dockerd, containerd, ...), and what they start (unpigz pulling an image), are the job's while the job's client or
+	container runs and no other client is at work (one that only looks, such as docker ps, logs or stats, isn't)."""
 
 	def __init__(self, job=None):
 		self.job, self.sid, self.roots = job, None, {os.getpid()}
@@ -1523,12 +1540,17 @@ class Containers:
 		event = {"kind": kind, "id": cid, "name": name or "", "image": image or "",
 			"compose": any(label in labels for label in COMPOSE_LABELS)}
 		job, other = [], []
-		for c in {(c.pid, c.start): c for _, cs in seen for c in cs}.values():
+		clients = list({(c.pid, c.start): c for _, cs in seen for c in cs}.values())
+		for c in clients:
 			could = could_start(c.command, c.words, event)
 			if c.mine and could:
 				job.append(c)
 			elif not c.mine and could is not False:  # one whose command line says too little counts against
 				other.append(c)
+		# A build step's container (Docker's old builder): made from the image so far, by its ID, and no client names it
+		if engine == "docker" and kind in ("create", "start") and IMAGE_ID.fullmatch(event["image"]) and not job and not other:
+			for c in step_builders(clients):
+				(job if c.mine else other).append(c)
 		with self.lock:
 			self.inbox.append(Sighting(kind, key, name, image, labels.get(JOB_LABEL), job, other))
 
@@ -1562,7 +1584,7 @@ class Containers:
 			return None
 		words = [w for w in cmd.decode(errors="replace").split("\0") if w]
 		command, rest = client_command(words)
-		return Client(pid, st[2], self.mine(pid, st), command, rest, " ".join(words))
+		return Client(pid, st[2], self.mine(pid, st), command, rest, " ".join(words), st[0])
 
 	def mine(self, pid, st):
 		"""Whether a client process is the job's, by Watch.own's rules: it carries the job's RIG_JOB, is in the job's
