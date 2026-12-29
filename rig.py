@@ -2096,7 +2096,8 @@ class Watch:
 		if measured and LINUX:
 			load, cut = self.at_most(load, t - self.prev_t, cpu_times())
 			cpu -= sum(cut.values())
-			self.others = {key: (p, c - cut.get(key, 0.0)) for key, (p, c) in self.others.items()}
+			left = {(p.pid, p.start) for _, _, p in load}  # one with nothing left of its load isn't at work
+			self.others = {key: (p, c - cut.get(key, 0.0)) for key, (p, c) in self.others.items() if key in left}
 		# One held back at the last look that has ended since: another rig.py if it marked itself, else it counts
 		ended = [p for key, (p, first) in self.pending.items()
 			if key not in held and (key[0] not in procs or procs[key[0]].start != key[1])]

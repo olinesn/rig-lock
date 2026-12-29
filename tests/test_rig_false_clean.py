@@ -125,6 +125,7 @@ def looks(monkeypatch):
 			# four CPUs: they have worked for used of the second's 4 CPU s. The look's own two counts are at the same moment
 			state["times"] = before[0] + 1.0, before[1] + used, before[2] + 4.0 - used, 4
 			return w.sample()[1]
+		look.watch = w
 		return look
 	return start
 
@@ -163,6 +164,19 @@ def test_a_program_that_a_look_missed_as_it_ended_is_not_load_now(looks):
 	# Beside it, a shell's short programs, which did run then: they stay, and what is too much goes from the largest
 	load = look(init(18000.0), shell(1.5), used=2.0)
 	assert [(p.pid, round(c, 1)) for c, _, p in load.top] == [(600, 1.5), (1, 0.8)] and round(load.cpu, 1) == 2.3
+
+
+@linux
+def test_a_leftover_with_nothing_left_of_its_load_is_not_at_work(looks):
+	# A program of an earlier run's job, still there, that collects one a look missed: at work only as far as the machine was
+	def leftover(kids):
+		return fake(800, "server", kids=kids, job="earlier-1")
+	look = looks(job="job-1")
+	look(leftover(0.0), shell(0.0), used=0.0)
+	load = look(leftover(500.0), shell(1.0), used=0.8)
+	assert [p.pid for _, _, p in load.top] == [600] and look.watch.others == {}
+	look(leftover(503.0), shell(1.0), used=3.5)
+	assert [(p.pid, round(c, 1)) for p, c in look.watch.others.values()] == [(800, 3.0)]
 
 
 @linux
