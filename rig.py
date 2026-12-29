@@ -1547,8 +1547,9 @@ class Containers:
 				job.append(c)
 			elif not c.mine and could is not False:  # one whose command line says too little counts against
 				other.append(c)
-		# A build step's container (Docker's old builder): made from the image so far, by its ID, and no client names it
-		if engine == "docker" and kind in ("create", "start") and IMAGE_ID.fullmatch(event["image"]) and not job and not other:
+		# A build step's container (Docker's old builder): made from the image so far, by its ID, and no client names it.
+		# Only as it is made: one that was there before and starts again now (a restart policy, docker's API) is no step
+		if engine == "docker" and kind == "create" and IMAGE_ID.fullmatch(event["image"]) and not job and not other:
 			for c in step_builders(clients):
 				(job if c.mine else other).append(c)
 		with self.lock:

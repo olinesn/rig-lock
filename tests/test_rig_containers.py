@@ -220,9 +220,11 @@ def client_of(pid, line, mine, ppid=1):
 	return rig.Client(pid, pid, mine, *rig.client_command(line.split()), line, ppid)
 
 
-def after_events(clients, events=OLD_BUILD_EVENTS):
-	"""A Containers of job-1's that has read events from Docker while clients ran."""
+def after_events(clients, events=OLD_BUILD_EVENTS, verdict=None):
+	"""A Containers of job-1's that has read events from Docker while clients ran; verdict: the container's before them."""
 	c = rig.Containers("job-1")
+	if verdict:
+		c.verdicts[("docker", OLD_STEP)] = verdict
 	c.clients_now = lambda now: clients
 	c.live["docker"] = 1
 	c.read_docker(None, io.BytesIO(events), "docker.sock")
@@ -236,13 +238,13 @@ def test_a_step_of_dockers_old_builder_is_the_builds_who_runs_it():
 	job = client_of(10, "docker build -t x .", True)
 	theirs = client_of(20, "docker build -t y .", False)
 	c = after_events([job])
-	assert c.verdicts[key] == (True, "started by the job's 10 (docker build -t x .)")  # its last event, a start
+	assert c.verdicts[key] == (True, "created by the job's 10 (docker build -t x .)")
 	assert c.take_notes()[0] == ("CONTAINER docker 622c4050fec5 crazy_stonebraker (sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09): "
 		"the job's, created by the job's 10 (docker build -t x .)")
 	assert after_events([client_of(10, "docker-compose build web", True)]).verdicts[key][0] is True
 	assert after_events([client_of(10, "docker compose up --build", True)]).verdicts[key][0] is True
 	# Someone else's build, or one of each: outside the job
-	assert after_events([theirs]).verdicts[key] == (False, "started by 20 (docker build -t y .)")
+	assert after_events([theirs]).verdicts[key] == (False, "created by 20 (docker build -t y .)")
 	assert after_events([job, theirs]).verdicts[key][0] is False
 
 
@@ -266,6 +268,17 @@ def test_a_build_that_makes_no_containers_makes_none_the_jobs():
 	# A container made from an image by its name isn't a build's step, but a program's on docker's API
 	named = OLD_BUILD_EVENTS.replace(b"sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09", b"nginx:1")
 	assert key not in after_events([client_of(10, "docker build -t x .", True)], named).verdicts
+
+
+def test_a_container_that_starts_again_during_a_build_is_no_step_of_it():
+	# One made earlier from an image's ID, by a restart policy or through docker's API: a build makes its steps' containers
+	key, start = ("docker", OLD_STEP), OLD_BUILD_EVENTS.splitlines(True)[-1]
+	job, theirs = client_of(10, "docker build -t x .", True), client_of(20, "docker build -t y .", False)
+	before = (False, "running since before the run")
+	assert after_events([job], start, before).verdicts[key] == before
+	assert key not in after_events([job], start).verdicts  # no client seen: the next looks decide
+	own = (True, "created by the job's 5 (docker run -d x)")
+	assert after_events([theirs], start, own).verdicts[key] == own  # nor does someone else's build take the job's
 
 
 def test_a_client_that_names_a_container_comes_before_a_build():
