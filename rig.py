@@ -1390,7 +1390,8 @@ class Containers:
 	and nobody else's does. Docker's old builder runs each step in a container instead, made from the image so far, by its
 	ID: when no client names such a container, whoever builds that way then made it (step_builders). The engines' daemons
 	(dockerd, containerd, ...), and what they start (unpigz pulling an image), are the job's while the job's client or
-	container runs and no other client is at work (one that only looks, such as docker ps, logs or stats, isn't)."""
+	container runs, and at the look after it ends, and no other client is at work (one that only looks, such as docker ps,
+	logs or stats, isn't)."""
 
 	def __init__(self, job=None):
 		self.job, self.sid, self.roots = job, None, {os.getpid()}
@@ -1411,6 +1412,7 @@ class Containers:
 		self.keys = {}  # (pid, start): what each process was to the engines at the last look (keys_of)
 		self.looks = 0
 		self.engine_own = self.build_own = False  # at the last look
+		self.job_was_on = False  # whether a client or container of the job's was there at the last look
 		self.notes = []  # lines for the run's log
 		self.unnoted = {}  # key: (look, t) its verdict changed at, its line waiting for an event to name it (note)
 		self.t = 0.0  # the last look's time (Watch.sample's)
@@ -1675,7 +1677,10 @@ class Containers:
 		for key, (look, since) in list(self.unnoted.items()):  # decided a look and GRACE s ago, no event has named it
 			if self.looks - look >= 1 and t - since >= GRACE:
 				self.note(key)
-		self.engine_own, self.build_own = job_on and not other_on, job_builds and not other_builds
+		# An engine's work since the last look was the job's if its client or container was there then: it tidies up after
+		# them (containerd, 0.4 cores as a docker build ended)
+		self.engine_own, self.build_own = (job_on or self.job_was_on) and not other_on, job_builds and not other_builds
+		self.job_was_on = job_on
 		self.looks += 1
 		self.publish()
 

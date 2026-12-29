@@ -192,6 +192,25 @@ def test_the_jobs_container_is_the_jobs_and_anothers_is_outside(machine):
 	assert [p.pid for _, _, p in w.sample()[1].top] == []
 
 
+def test_an_engine_tidying_up_after_the_jobs_client_works_for_the_job(machine):
+	# containerd's work between two looks, when the job's docker build ended between them: still for that build. Not what it
+	# does after that, nor when someone else's client is at work by then
+	def looks(then=()):
+		machine.clear()
+		machine.update({100: fake(100, "docker build -t x .", job="job-1", client=True),
+			400: fake(400, "/usr/bin/containerd", ctr=("engine", "containerd"))})
+		w, out = rig.Watch(job="job-1", containers=rig.Containers("job-1")), []
+		w.sample()
+		del machine[100]
+		machine.update(then)
+		for _ in range(2):
+			machine[400].cpu += 1.0
+			out.append([p.pid for _, _, p in w.sample()[1].top])
+		return out
+	assert looks() == [[], [400]]
+	assert looks({500: fake(500, "docker pull ubuntu", client=True)}) == [[400], [400]]
+
+
 def test_a_build_step_is_the_jobs_while_only_the_jobs_client_builds(machine):
 	c = rig.Containers("job-1")
 	machine.update({p.pid: p for p in (fake(100, "docker build -t x .", job="job-1", client=True),
