@@ -548,6 +548,21 @@ def disk_bytes():
 	(Watch.sample)."""
 	return rig_windows.disk_bytes() if WINDOWS else None
 
+def cpu_times(path="/proc/stat"):
+	"""(when, CPU s the machine's CPUs have worked, CPU s they have idled, how many CPUs): running counts (Linux), or None."""
+	data = read_small(path)
+	try:
+		lines = [l.split() for l in data.decode().splitlines() if l.startswith("cpu")]
+		user, nice, system, idle, iowait, irq, softirq, steal = (int(x) / HZ for x in lines[0][1:9])
+		return time.monotonic(), user + nice + system + irq + softirq + steal, idle + iowait, len(lines) - 1
+	except (AttributeError, IndexError, ValueError):
+		return None
+
+def cpu_used(before, now):
+	"""The CPU s everything on the machine can have used between two cpu_times, at most. Two counts of it, and the larger
+	one: what its CPUs worked (sampled at each tick), and all they had less what they idled (timed)."""
+	return max(now[1] - before[1], (now[0] - before[0]) * now[3] - (now[2] - before[2]))
+
 def proc_start(pid):
 	"""When pid started (an opaque number), None if it isn't running; -1 or 0 if it runs but that is unknown."""
 	if WINDOWS:
@@ -1850,6 +1865,7 @@ def container_tag(p):
 # s after the last look before the load can be measured again (half a PERIOD if that is less): CPU time comes in steps of
 # 1/100 s, so a look 0.04 s after the last took a program on one core for 2.7
 MIN_LOOK = 0.2
+CPU_SLACK = 0.1  # cores (Linux): what rounding (CPU time comes in steps of 1/100 s) may add to what the machine used
 UNSEEN_CPU = 0.25  # cores (Windows): less than this that no program seen used isn't counted: rig.py's own nvidia-smi, rounding
 
 def nobody(text):
@@ -1873,6 +1889,7 @@ class Watch:
 		self.me = {os.getpid()}
 		self.prev, self.prev_t, self.prev_disk = {}, None, None  # prev: {(pid, start): (CPU s, bytes, kids, ppid)}
 		self.newest = None  # the latest start at the last look: a process started since is new
+		self.cpu_marks = []  # Linux: cpu_times before each of the last two looks (at_most)
 		self.owed, self.mute = {}, set()  # children that have ended (ended_children)
 		self.prev_cpu = None  # Windows: (all of Windows' CPU s, the job's), at the last look
 		self.unseen = None  # how nvidia-smi failed at the last look, so nobody knows who used the GPU, or None
@@ -1981,6 +1998,25 @@ class Watch:
 		ended = max(0.0, ended - now[0])
 		return p.cpu - cpu + ended, max(0, io - now[1]) if LINUX else io, ended
 
+	def at_most(self, load, dt, now):
+		"""load ([(cores, MB/s, Proc)]) with what programs that have ended used (Proc.brief) cut to what the whole machine
+		can have used by now (cpu_times), and {(pid, start): the cores cut}; Linux. A process's count of its ended children
+		takes in all that a child ever used, when it collects it: one that a look missed as it ended (the run before this
+		one, its hours of tests included, as it hands over the rig) would else be thousands of cores at the next look. What
+		the machine used is counted from before the look before the last one: a program can end at one look and be collected
+		by the next."""
+		if not self.cpu_marks or not self.cpu_marks[0] or not now:
+			return load, {}
+		over = sum(getattr(p, "brief", None) or 0.0 for _, _, p in load) - cpu_used(self.cpu_marks[0], now) / dt - CPU_SLACK
+		out, cut = [], {}
+		for c, b, p in sorted(load, key=lambda x: -(getattr(x[2], "brief", None) or 0.0)):
+			x = min(getattr(p, "brief", None) or 0.0, max(0.0, over))
+			if x:
+				over, p.brief, cut[(p.pid, p.start)] = over - x, p.brief - x, x
+			if c - x > 0.05 or b > 1:
+				out.append((c - x, b, p))
+		return out, cut
+
 	def windows_cpu(self):
 		"""Windows: (all of Windows' CPU s, the job's), both with the programs that have ended; None where the job's
 		isn't known (a held pid, no job object, a job on another GPU beside it)."""
@@ -2000,7 +2036,7 @@ class Watch:
 		if self.reap is not None:  # what rig.py adopted from the job (become_subreaper) and has ended
 			reap_orphans(self.reap)
 		# Windows' monotonic() ticks every 15.6 ms
-		t = time.perf_counter()
+		t, mark = time.perf_counter(), cpu_times() if LINUX else None
 		procs = scan(self.own_pids, gpus=True) if self.gpu is not None or holders else scan(self.own_pids)
 		self.unseen = SMI_FAILED[0]
 		disk, all_cpu = disk_bytes(), self.windows_cpu()
@@ -2057,6 +2093,11 @@ class Watch:
 				load.append((c, b, p))
 				if p.job and p.job != self.job and p.pid not in self.ancestors:
 					self.others[key] = (p, c)
+		if measured and LINUX:
+			load, cut = self.at_most(load, t - self.prev_t, cpu_times())
+			cpu -= sum(cut.values())
+			left = {(p.pid, p.start) for _, _, p in load}  # one with nothing left of its load isn't at work
+			self.others = {key: (p, c - cut.get(key, 0.0)) for key, (p, c) in self.others.items() if key in left}
 		# One held back at the last look that has ended since: another rig.py if it marked itself, else it counts
 		ended = [p for key, (p, first) in self.pending.items()
 			if key not in held and (key[0] not in procs or procs[key[0]].start != key[1])]
@@ -2070,6 +2111,7 @@ class Watch:
 		if measured or self.prev_t is None:
 			self.prev = {(p.pid, p.start): (p.cpu, p.io, getattr(p, "kids", None), p.ppid) for p in procs.values()}
 			self.newest = max([p.start for p in procs.values() if p.start is not None], default=None)
+			self.cpu_marks = self.cpu_marks[-1:] + [mark]
 		# Known background (background.json), each entry's processes together: within its ceilings it is
 		# taken out of what is left (rest); above them it stays in, as anything else's load would. Only
 		# processes in load (over 0.05 cores or 1 MB/s) are looked at: the rest of a listed program stays in
