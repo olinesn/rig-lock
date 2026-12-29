@@ -226,7 +226,7 @@ def after_events(clients, events=OLD_BUILD_EVENTS, verdict=None):
 	if verdict:
 		c.verdicts[("docker", OLD_STEP)] = verdict
 	c.clients_now = lambda now: clients
-	c.live["docker"] = 1
+	c.live["docker"], c.stopping = 1, True  # stopping: the events end here, which is nothing to note
 	c.read_docker(None, io.BytesIO(events), "docker.sock")
 	c.drain()
 	return c
