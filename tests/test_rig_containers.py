@@ -193,22 +193,29 @@ def test_the_jobs_container_is_the_jobs_and_anothers_is_outside(machine):
 
 
 def test_an_engine_tidying_up_after_the_jobs_client_works_for_the_job(machine):
-	# containerd's work between two looks, when the job's docker build ended between them: still for that build. Not what it
-	# does after that, nor when someone else's client is at work by then
-	def looks(then=()):
+	# containerd's work between two looks, when the job's client ended between them: still for that client, if it was the only
+	# one at work. Not what containerd does after that
+	def looks(client="docker build -t x .", beside=None, then=None):
 		machine.clear()
-		machine.update({100: fake(100, "docker build -t x .", job="job-1", client=True),
+		machine.update({100: fake(100, client, job="job-1", client=True),
 			400: fake(400, "/usr/bin/containerd", ctr=("engine", "containerd"))})
+		if beside:
+			machine[500] = fake(500, beside, client=True)
 		w, out = rig.Watch(job="job-1", containers=rig.Containers("job-1")), []
 		w.sample()
 		del machine[100]
-		machine.update(then)
+		machine.pop(500, None)
+		if then:
+			machine[501] = fake(501, then, client=True)
 		for _ in range(2):
 			machine[400].cpu += 1.0
 			out.append([p.pid for _, _, p in w.sample()[1].top])
 		return out
 	assert looks() == [[], [400]]
-	assert looks({500: fake(500, "docker pull ubuntu", client=True)}) == [[400], [400]]
+	assert looks(beside="docker ps") == [[], [400]]  # someone else's that only looks changes nothing
+	assert looks(beside="docker pull ubuntu") == [[400], [400]]  # someone else's was at work too: whose work was it?
+	assert looks(then="docker pull ubuntu") == [[400], [400]]
+	assert looks(client="docker ps") == [[400], [400]]  # the job's own only looked: nothing to tidy up
 
 
 def test_a_build_step_is_the_jobs_while_only_the_jobs_client_builds(machine):

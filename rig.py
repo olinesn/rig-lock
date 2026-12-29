@@ -1390,8 +1390,8 @@ class Containers:
 	and nobody else's does. Docker's old builder runs each step in a container instead, made from the image so far, by its
 	ID: when no client names such a container, whoever builds that way then made it (step_builders). The engines' daemons
 	(dockerd, containerd, ...), and what they start (unpigz pulling an image), are the job's while the job's client or
-	container runs, and at the look after it ends, and no other client is at work (one that only looks, such as docker ps,
-	logs or stats, isn't)."""
+	container runs and no other client is at work (one that only looks, such as docker ps, logs or stats, isn't), and for
+	one look more if only the job's was at work at the last one."""
 
 	def __init__(self, job=None):
 		self.job, self.sid, self.roots = job, None, {os.getpid()}
@@ -1412,7 +1412,7 @@ class Containers:
 		self.keys = {}  # (pid, start): what each process was to the engines at the last look (keys_of)
 		self.looks = 0
 		self.engine_own = self.build_own = False  # at the last look
-		self.job_was_on = False  # whether a client or container of the job's was there at the last look
+		self.job_alone = False  # whether the job, and nobody else, had a client or container at work at the last look
 		self.notes = []  # lines for the run's log
 		self.unnoted = {}  # key: (look, t) its verdict changed at, its line waiting for an event to name it (note)
 		self.t = 0.0  # the last look's time (Watch.sample's)
@@ -1640,14 +1640,15 @@ class Containers:
 		self.t = t = time.perf_counter() if t is None else t
 		self.keys = self.keys_of(procs)
 		self.drain()
-		job_on = job_builds = other_on = other_builds = False
+		job_on = job_works = job_builds = other_on = other_builds = False
 		for p in procs.values():
 			words = getattr(p, "client", None)
 			if not words or p.pid in self.helpers:
 				continue
 			command, rest = client_command(words)
 			if own(p):
-				job_on, job_builds = True, job_builds or building(command, rest)
+				job_on, job_works = True, job_works or not looking(command)
+				job_builds = job_builds or building(command, rest)
 			else:  # one whose command line says too little counts against
 				other_on = other_on or not looking(command)
 				other_builds = other_builds or command is None or building(command, rest)
@@ -1659,7 +1660,7 @@ class Containers:
 		for key, ps in members.items():
 			verdict = self.verdicts.get(key)
 			if verdict:
-				job_on = job_on or verdict[0]
+				job_on, job_works = job_on or verdict[0], job_works or verdict[0]
 			elif key in self.before:
 				self.settle(key, False, "running since before the run")
 			# No event decided it, but the job started it: Podman's conmon, which a podman run of the job's leaves behind,
@@ -1667,7 +1668,7 @@ class Containers:
 			# is True here only by its own rules: this container has no verdict
 			elif any(own(p) for p in ps):
 				self.settle(key, True, "its processes descend from the job's")
-				job_on = True
+				job_on = job_works = True
 			elif self.looks == 0:
 				self.settle(key, False, "running as the run began")
 			elif not self.live.get(key[0]):
@@ -1677,10 +1678,10 @@ class Containers:
 		for key, (look, since) in list(self.unnoted.items()):  # decided a look and GRACE s ago, no event has named it
 			if self.looks - look >= 1 and t - since >= GRACE:
 				self.note(key)
-		# An engine's work since the last look was the job's if its client or container was there then: it tidies up after
-		# them (containerd, 0.4 cores as a docker build ended)
-		self.engine_own, self.build_own = (job_on or self.job_was_on) and not other_on, job_builds and not other_builds
-		self.job_was_on = job_on
+		# An engine tidies up after a client or container that has just ended (containerd, 0.4 cores as a docker build did):
+		# its work since the last look was the job's if only the job had one at work then, and nobody else has one now
+		self.engine_own, self.build_own = (job_on or self.job_alone) and not other_on, job_builds and not other_builds
+		self.job_alone = job_works and not other_on
 		self.looks += 1
 		self.publish()
 
