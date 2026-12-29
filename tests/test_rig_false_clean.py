@@ -100,20 +100,30 @@ def test_the_jobs_own_short_programs_are_not_load(rig, tmp_path):
 
 @pytest.fixture
 def looks(monkeypatch):
-	"""Looks a second apart at made-up processes: look(p, ...) gives the load outside the job there."""
+	"""Looks a second apart at made-up processes: look(p, ...) gives the load outside the job there. used: what the whole
+	machine used since the look before, in CPU s; without it, that isn't known."""
 	clock = iter(range(1000))
-	state = {}
+	state = {"used": None, "times": (0.0, 0.0, 0.0, 4)}
 	monkeypatch.setattr(riglib, "scan", lambda own=(), gpus=False: {p.pid: p for p in state["now"]})
 	monkeypatch.setattr(riglib, "disk_bytes", lambda: None)
 	monkeypatch.setattr(riglib, "cmdline", lambda p: p.cmd)
 	monkeypatch.setattr(riglib.time, "perf_counter", lambda: float(next(clock)))
 	monkeypatch.setattr(riglib.Watch, "windows_cpu", lambda self: None, raising=False)
+	monkeypatch.setattr(riglib, "cpu_times", lambda: state["times"], raising=False)
 
 	def start(**kw):
 		w = riglib.Watch(**kw)
 
-		def look(*found):
+		def look(*found, used=None):
 			state["now"] = [fake(os.getpid(), "rig.py", ppid=0, start=0)] + list(found)
+			before = state["times"]
+			if used is None:
+				state["times"] = None
+				load = w.sample()[1]
+				state["times"] = before
+				return load
+			# four CPUs: they have worked for used of the second's 4 CPU s. The look's own two counts are at the same moment
+			state["times"] = before[0] + 1.0, before[1] + used, before[2] + 4.0 - used, 4
 			return w.sample()[1]
 		return look
 	return start
@@ -136,6 +146,87 @@ def test_an_ended_program_counts_once(looks):
 	assert round(look(shell(151.7)).cpu, 2) == 0.2
 	# And one that started and ended between two looks was never counted: all of it is
 	assert round(look(shell(155.7)).cpu, 2) == 4.0
+
+
+@linux
+def test_a_program_that_a_look_missed_as_it_ended_is_not_load_now(looks):
+	# The run before this one hands over the rig and ends as this run's first look is taken: not in that look any more, and
+	# not in init's count of ended children yet. A look later init has all it ever used, its hours of tests too: on a lab
+	# machine that was read as 4462.5 cores
+	def init(kids):
+		return fake(1, "init", ppid=0, start=1, kids=kids)
+	look = looks()
+	look(init(100.0), shell(0.0), used=0.2)
+	load = look(init(9025.0), shell(0.0), used=0.2)
+	assert 0.2 <= round(load.cpu, 2) <= 0.3 and "1 0.3 cores" in riglib.load_text(load)  # what the machine used, at most
+	assert round(look(init(9025.0), shell(0.0), used=0.2).cpu, 2) == 0.0
+	# Beside it, a shell's short programs, which did run then: they stay, and what is too much goes from the largest
+	load = look(init(18000.0), shell(1.5), used=2.0)
+	assert [(p.pid, round(c, 1)) for c, _, p in load.top] == [(600, 1.5), (1, 0.8)] and round(load.cpu, 1) == 2.3
+
+
+@linux
+def test_what_ended_programs_really_used_is_load(looks):
+	look = looks()
+	look(shell(0.0), used=0.0)
+	assert round(look(shell(3.0), used=3.1).cpu, 2) == 3.0
+	# One that used its CPU before a look, and that its shell collects after it, when the machine rests
+	assert round(look(shell(3.0), used=2.5).cpu, 2) == 0.0
+	assert round(look(shell(5.4), used=0.0).cpu, 2) == 2.4
+	# A program still there is no matter of this: it counts as it did
+	look(shell(5.4), fake(700, "busy", cpu=10.0), used=0.0)
+	assert round(look(shell(5.4), fake(700, "busy", cpu=12.0), used=0.0).cpu, 2) == 2.0
+
+
+@linux
+def test_the_machines_cpu_count(tmp_path):
+	stat = tmp_path / "stat"
+	stat.write_text("cpu  100 20 30 5000 50 1 2 3 40 0\ncpu0 50 10 15 2500 25 1 1 2 20 0\ncpu1 50 10 15 2500 25 0 1 1 20 0\nintr 1 2\n")
+	hz = riglib.HZ
+	assert riglib.cpu_times(str(stat))[1:] == (pytest.approx(156 / hz), pytest.approx(5050 / hz), 2)
+	assert riglib.cpu_times(str(tmp_path / "none")) is None
+	# What the CPUs worked, or all they had less what they idled: the larger one
+	assert riglib.cpu_used((10.0, 5.0, 100.0, 4), (12.0, 6.0, 107.5, 4)) == 1.0
+	assert riglib.cpu_used((10.0, 5.0, 100.0, 4), (12.0, 6.0, 105.0, 4)) == 3.0
+	# And on this machine: a program that keeps a core busy shows
+	before, t = riglib.cpu_times(), time.monotonic()
+	while time.monotonic() - t < 1:
+		pass
+	assert riglib.cpu_used(before, riglib.cpu_times()) > 0.8
+
+
+@linux
+def test_a_real_program_a_look_missed_as_it_ended_is_not_load_now(tmp_path):
+	# Four programs that used a second of CPU each have ended, and their parent collects them only after the first look
+	ended, collect = tmp_path / "ended", tmp_path / "collect"
+	code = """if 1:
+		import os, sys, time
+		kids = []
+		for _ in range(4):
+			pid = os.fork()
+			if not pid:
+				while time.process_time() < 1.0: pass
+				os._exit(0)
+			kids.append(pid)
+		while any(open("/proc/%d/stat" % k).read().rsplit(")", 1)[1].split()[0] != "Z" for k in kids): time.sleep(0.02)
+		open(sys.argv[1], "w").close()
+		while not os.path.exists(sys.argv[2]): time.sleep(0.01)
+		for k in kids: os.waitpid(k, 0)
+		time.sleep(30)"""
+	parent = subprocess.Popen([sys.executable, "-c", code, str(ended), str(collect)])
+	try:
+		until(ended.exists, what="the programs to end")
+		w = riglib.Watch()
+		w.me = set()
+		w.sample()
+		collect.write_text("")
+		time.sleep(0.5)
+		load = w.sample()[1]
+	finally:
+		parent.kill()
+		parent.wait()
+	# 4 CPU s in half a second would be 8 cores; the machine did next to nothing then
+	assert sum(c for c, _, p in load.top if p.pid == parent.pid) < 2.0, riglib.load_text(load, 6)
 
 
 def test_a_program_whose_parent_ended_too_does_not_count_twice(looks):
